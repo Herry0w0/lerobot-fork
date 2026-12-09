@@ -47,11 +47,17 @@ from lerobot.policies.pi05 import (  # noqa: E402
     PI05Policy,
     make_pi05_pre_post_processors,
 )
-from lerobot.policies.pi05.modeling_pi05 import PI05Pytorch, SpatialMetricDepthHead  # noqa: E402
+from lerobot.policies.pi05.modeling_pi05 import (  # noqa: E402
+    PI05Pytorch,
+    SpatialMetricDepthHead,
+    _prepare_trained_rtc_prefix,
+)
 from lerobot.policies.pi05.processor_pi05 import (  # noqa: E402
     Pi05PrepareStateTokenizerProcessorStep,
     SplitAnchorActionPostprocessorStep,
     make_pi05_pre_post_processors_from_pretrained,
+    processor_eval_mode,
+    set_processor_training,
     validate_no_geometric_augmentations_for_spatial_supervision,
 )
 from lerobot.processor.pipeline import PolicyProcessorPipeline  # noqa: E402
@@ -296,54 +302,86 @@ def test_pi05_config_depth_exclusion_metadata_sync_and_validation():
 
 
 def test_processor_clamp_state_dropout_and_split_anchor():
-    step = Pi05PrepareStateTokenizerProcessorStep(
+    # 1. Default runtime mode is eval (_training=False): even WITH ground-truth ACTION present
+    # (held-out eval_dataloader or offline replay), dropout and noise MUST NOT trigger!
+    step_hier = Pi05PrepareStateTokenizerProcessorStep(
         max_state_dim=32,
         include_state_in_prompt=True,
-        state_dropout_prob=1.0,
+        state_dropout_prob=0.0,
+        state_joint_dropout_prob=1.0,
         state_dropout_preserve_from_dim=16,
+        state_joint_noise_std=0.25,
     )
+    assert step_hier.training is False
 
-    # Training (action present): state_dropout zeroes [0:16] -> bin 128, preserves [16:22] & clamps < q01 -> bin 0
     state_in = torch.zeros(1, 22)
     state_in[0, :16] = 0.85
     state_in[0, 16] = -5.0  # < q01 OOD spike! Must clamp to -1.0 -> bin 0 (never -1!)
     state_in[0, 17] = 5.0   # > q99 OOD spike! Must clamp to +1.0 -> bin 255
     state_in[0, 18:22] = torch.tensor([-0.5, 0.0, 0.5, 0.9])
 
-    tr_train = {
+    tr_with_action = {
         TransitionKey.OBSERVATION: {OBS_STATE: state_in.clone()},
         TransitionKey.ACTION: torch.zeros(1, 50, 23),
         TransitionKey.COMPLEMENTARY_DATA: {"task": ["sort parcel"]},
     }
-    out_train = step(tr_train)
-    prompt_train = out_train[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
-    assert "State:" in prompt_train
-    bins_train = [int(x) for x in prompt_train.split("State: ")[1].split(";")[0].split()]
-    assert len(bins_train) == 22
-    assert all(0 <= b <= 255 for b in bins_train)
-    assert all(b == 128 for b in bins_train[:16])  # arm+gripper neutralized to midpoint 128
-    assert bins_train[16] == 0   # clamped to 0, NOT -1
-    assert bins_train[17] == 255 # clamped to 255
+    out_eval_with_action = step_hier(tr_with_action)
+    prompt_eval = out_eval_with_action[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
+    assert "State:" in prompt_eval and "Force:" not in prompt_eval
+    bins_eval = [int(x) for x in prompt_eval.split("State: ")[1].split(";")[0].split()]
+    assert len(bins_eval) == 22
+    assert all(b > 200 for b in bins_eval[:16])
+    assert bins_eval[16] == 0   # clamped to 0, NOT -1
+    assert bins_eval[17] == 255 # clamped to 255
 
-    # Inference (action is None): state_dropout MUST NOT trigger!
-    tr_infer = {
-        TransitionKey.OBSERVATION: {OBS_STATE: state_in.clone()},
-        TransitionKey.COMPLEMENTARY_DATA: {"task": ["sort parcel"]},
-    }
-    out_infer = step(tr_infer)
-    prompt_infer = out_infer[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
-    bins_infer = [int(x) for x in prompt_infer.split("State: ")[1].split(";")[0].split()]
-    assert all(b > 200 for b in bins_infer[:16])
-    assert bins_infer[16] == 0
+    # 2. Training mode + joint-only dropout: omits 16D joints cleanly via dedicated Force: clause
+    # (NO fake bin-127/128 median-pose corruption!), preserves trailing 6D F/T bins.
+    step_hier.set_training(True)
+    out_force = step_hier(tr_with_action)
+    prompt_force = out_force[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
+    assert "State:" not in prompt_force
+    assert "Force: " in prompt_force
+    force_bins = [int(x) for x in prompt_force.split("Force: ")[1].split(";")[0].split()]
+    assert len(force_bins) == 6
+    assert force_bins[0] == 0
+    assert force_bins[1] == 255
+    assert all(0 <= b <= 255 for b in force_bins)
 
-    # state_dropout_preserve_from_dim=None omits entire state during training
+    # 3. Training mode + full SLA dropout (state_dropout_prob=1.0): omits State: and Force: completely
     step_full_drop = Pi05PrepareStateTokenizerProcessorStep(
-        state_dropout_prob=1.0, state_dropout_preserve_from_dim=None
+        state_dropout_prob=1.0, state_dropout_preserve_from_dim=16
     )
-    out_drop_all = step_full_drop(tr_train)
-    assert "State:" not in out_drop_all[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
+    step_full_drop.set_training(True)
+    out_drop_all = step_full_drop(tr_with_action)
+    prompt_drop = out_drop_all[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
+    assert prompt_drop == "Task: sort parcel;\nAction: "
 
-    # SplitAnchorActionPostprocessorStep splits [:16] vs [16:]
+    # 4. Training mode + joint noise only perturbs [:16], preserving trailing F/T [16:22] exactly
+    np.random.seed(123)
+    step_noise = Pi05PrepareStateTokenizerProcessorStep(
+        state_dropout_prob=0.0,
+        state_joint_dropout_prob=0.0,
+        state_dropout_preserve_from_dim=16,
+        state_joint_noise_std=0.20,
+    )
+    step_noise.set_training(True)
+    out_noisy = step_noise(tr_with_action)
+    bins_noisy = [
+        int(x) for x in out_noisy[TransitionKey.COMPLEMENTARY_DATA]["task"][0].split("State: ")[1].split(";")[0].split()
+    ]
+    assert bins_noisy[16:] == bins_eval[16:]
+    assert bins_noisy[:16] != bins_eval[:16]
+
+    # 5. processor_eval_mode context manager disables training state temporarily and restores it
+    fake_pipeline = SimpleNamespace(steps=[step_hier])
+    assert step_hier.training is True
+    with processor_eval_mode(fake_pipeline):
+        assert step_hier.training is False
+        p_in_ctx = step_hier(tr_with_action)[TransitionKey.COMPLEMENTARY_DATA]["task"][0]
+        assert "State:" in p_in_ctx and "Force:" not in p_in_ctx
+    assert step_hier.training is True
+
+    # 6. SplitAnchorActionPostprocessorStep splits [:16] vs [16:]
     splitter = SplitAnchorActionPostprocessorStep(enabled=True, robot_action_dim=16)
     raw_action = torch.arange(23 * 4, dtype=torch.float32).reshape(1, 4, 23)
     tr_post = {
@@ -358,6 +396,119 @@ def test_processor_clamp_state_dropout_and_split_anchor():
     torch.testing.assert_close(splitter.get_last_predicted_anchor(), raw_action[..., 16:])
     splitter.reset()
     assert splitter.get_last_predicted_anchor() is None
+
+
+def test_pi05_upgraded_config_validations_and_rtc_prefix_partial_dims():
+    # Invalid new config fields fail fast
+    with pytest.raises(ValueError, match="vlm_lr_multiplier"):
+        PI05Config(vlm_lr_multiplier=0.0)
+    with pytest.raises(ValueError, match="anchor_size_dim_slice"):
+        PI05Config(anchor_size_dim_slice=(19, 22))
+    with pytest.raises(ValueError, match="overlaps"):
+        PI05Config(anchor_dim_slice=(16, 20), anchor_size_dim_slice=(19, 22), anchor_active_dim=22)
+    with pytest.raises(ValueError, match="state_dropout_prob \\+ state_joint_dropout_prob"):
+        PI05Config(state_dropout_prob=0.6, state_joint_dropout_prob=0.5, state_dropout_preserve_from_dim=16)
+    with pytest.raises(ValueError, match="state_dropout_preserve_from_dim"):
+        PI05Config(state_joint_dropout_prob=0.25, state_dropout_preserve_from_dim=None)
+    with pytest.raises(ValueError, match="state_joint_noise_std"):
+        PI05Config(state_joint_noise_std=-0.01)
+    with pytest.raises(ValueError, match="wrist_camera_dropout_prob"):
+        PI05Config(wrist_camera_dropout_prob=1.5)
+
+    # _prepare_trained_rtc_prefix: full 23D clamps all 32 dims; partial 16D leaves anchor [16:23] free!
+    x_t = torch.zeros(2, 50, 32)
+    prev_23 = torch.ones(2, 10, 23)
+    _, mask_23 = _prepare_trained_rtc_prefix(x_t, prev_23, inference_delay=4, training_max_delay=8, original_action_dim=23)
+    assert mask_23[:, :4, :].all()
+    assert not mask_23[:, 4:, :].any()
+
+    prev_16 = torch.ones(2, 10, 16)
+    padded_16, mask_16 = _prepare_trained_rtc_prefix(
+        x_t, prev_16, inference_delay=4, training_max_delay=8, original_action_dim=23
+    )
+    assert padded_16[:, :4, :16].eq(1.0).all()
+    assert mask_16[:, :4, :16].all()
+    assert not mask_16[:, :4, 16:23].any()  # anchor dims remain free to denoise!
+    assert mask_16[:, :4, 23:].all()        # padded tail remains clamped to 0.0
+    assert not mask_16[:, 4:, :].any()
+
+
+def test_stratified_eval_split_and_uniform_max_eval_samples(tmp_path: Path):
+    from lerobot.configs.default import DatasetConfig
+    from lerobot.configs.train import TrainPipelineConfig
+    from lerobot.datasets.factory import make_train_eval_datasets
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+    from lerobot.scripts.lerobot_train import _select_stratified_eval_indices
+
+    # 1. _select_stratified_eval_indices spans all episodes proportionally from start to finish
+    ep_lengths = {12: 213, 23: 656, 45: 846, 66: 1014, 86: 1504, 109: 563}
+    ep_arr = np.concatenate([np.full(n, ep, dtype=np.int64) for ep, n in ep_lengths.items()])
+    task_arr = np.zeros_like(ep_arr)
+    selected = _select_stratified_eval_indices(task_arr, ep_arr, max_eval_samples=512)
+    assert len(selected) == 512
+    sel_eps = ep_arr[selected]
+    for ep, n in ep_lengths.items():
+        ep_positions = np.flatnonzero(ep_arr == ep)
+        chosen_in_ep = np.intersect1d(selected, ep_positions)
+        assert len(chosen_in_ep) >= 15, f"Episode {ep} under-represented: {len(chosen_in_ep)}"
+        # Must cover both start and end of every episode (not [:per_task]!)
+        assert chosen_in_ep[0] == ep_positions[0]
+        assert chosen_in_ep[-1] == ep_positions[-1]
+
+    # 2. Explicit eval_episodes & eval_split_strategy="uniform" on a real tiny dataset
+    ds_root = tmp_path / "split_ds"
+    ds = LeRobotDataset.create(
+        repo_id="local/dummy_split",
+        fps=30,
+        features={
+            "observation.state": {"dtype": "float32", "shape": (22,), "names": list(STATE_NAMES_22)},
+            "action": {"dtype": "float32", "shape": (23,), "names": list(ACTION_NAMES_23)},
+            "observation.images.base_0_rgb": {
+                "dtype": "image",
+                "shape": (32, 32, 3),
+                "names": ["height", "width", "channel"],
+            },
+        },
+        root=ds_root,
+    )
+    for _ in range(10):
+        for _ in range(3):
+            ds.add_frame(
+                {
+                    "observation.state": np.zeros(22, dtype=np.float32),
+                    "action": np.zeros(23, dtype=np.float32),
+                    "observation.images.base_0_rgb": np.zeros((32, 32, 3), dtype=np.uint8),
+                    "task": "sort parcel",
+                }
+            )
+        ds.save_episode()
+    ds.finalize()
+
+    p_cfg = PI05Config(device="cpu", push_to_hub=False)
+    t_explicit = TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="local/dummy_split", root=str(ds_root), eval_episodes=[0, 5, 9]),
+        policy=p_cfg,
+        output_dir=tmp_path / "out_exp",
+        eval_steps=10,
+    )
+    t_explicit.validate()
+    tr_ds, ev_ds = make_train_eval_datasets(t_explicit)
+    assert tr_ds.episodes == [1, 2, 3, 4, 6, 7, 8]
+    assert ev_ds is not None and ev_ds.episodes == [0, 5, 9]
+
+    t_unif = TrainPipelineConfig(
+        dataset=DatasetConfig(
+            repo_id="local/dummy_split", root=str(ds_root), eval_split=0.3, eval_split_strategy="uniform"
+        ),
+        policy=p_cfg,
+        output_dir=tmp_path / "out_unif",
+        eval_steps=10,
+    )
+    t_unif.validate()
+    tr_u, ev_u = make_train_eval_datasets(t_unif)
+    assert ev_u is not None and len(ev_u.episodes) == 3
+    assert ev_u.episodes[0] == 0 and ev_u.episodes[-1] == 9
+    assert len(tr_u.episodes) == 7
 
 
 def test_relative_action_processor_22d_state_vs_23d_action():
@@ -568,12 +719,14 @@ def test_make_pi05_pre_post_processors_from_pretrained_configures_steps():
     assert split_steps[0].robot_action_dim == 16
 
     # Reloading from a saved fine-tuned pipeline updates SplitAnchorActionPostprocessorStep in-place (no duplicate!)
+    # and keeps state dropout disabled (_training=False) by default on load!
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
+        set_processor_training(pre, True)
         pre.save_pretrained(td)
         post.save_pretrained(td)
-        _, post2 = make_pi05_pre_post_processors_from_pretrained(
+        pre2, post2 = make_pi05_pre_post_processors_from_pretrained(
             config=cfg,
             pretrained_path=td,
             dataset_stats=ds_meta.stats,
@@ -581,6 +734,8 @@ def test_make_pi05_pre_post_processors_from_pretrained_configures_steps():
         )
         split_steps2 = [s for s in post2.steps if isinstance(s, SplitAnchorActionPostprocessorStep)]
         assert len(split_steps2) == 1
+        state_steps2 = [s for s in pre2.steps if isinstance(s, Pi05PrepareStateTokenizerProcessorStep)]
+        assert len(state_steps2) == 1 and state_steps2[0].training is False
 
 
 # ============================================================================
@@ -1109,3 +1264,111 @@ def test_pi05_depth_stats_uint16_sentinel_vs_millimeter_guard():
     ds_meta_mm.stats["observation.depths.head_left"]["q99"] = torch.full((1, 1, 1), 4092.0)
     with pytest.raises(ValueError, match="millimeter"):
         PI05Policy(cfg_ok, dataset_meta=ds_meta_mm)
+
+
+@require_cuda
+def test_gpu_split_anchor_weights_differential_lr_depth_rgb_key_and_wrist_dropout():
+    # Put left_arm BEFORE head_left to prove depth_rgb_key slices non-zero camera index cleanly!
+    ds_meta = _make_ds_meta(use_galbot_cam_names=True)
+    p_feats = dataset_to_policy_features(ds_meta.features)
+    ordered_inputs = {
+        "observation.images.left_arm": p_feats["observation.images.left_arm"],
+        "observation.images.head_left": p_feats["observation.images.head_left"],
+        "observation.images.right_arm": p_feats["observation.images.right_arm"],
+        "observation.depths.head_left": p_feats["observation.depths.head_left"],
+        OBS_STATE: p_feats[OBS_STATE],
+    }
+    cfg = PI05Config(
+        paligemma_variant="gemma_2b",
+        action_expert_variant="gemma_300m",
+        dtype=torch.bfloat16,
+        device="cuda",
+        push_to_hub=False,
+        chunk_size=8,
+        n_action_steps=8,
+        spatial_supervision_mode="metric_depth",
+        spatial_capture_layer=12,
+        spatial_loss_weight=0.25,
+        depth_key="observation.depths.head_left",
+        depth_rgb_key="observation.images.head_left",
+        anchor_dim_slice=(16, 19),
+        anchor_size_dim_slice=(19, 22),
+        anchor_active_dim=22,
+        anchor_xyz_loss_weight=0.5,
+        anchor_size_loss_weight=0.25,
+        anchor_active_loss_weight=1.0,
+        vlm_lr_multiplier=0.2,
+        optimizer_lr=5e-5,
+        scheduler_decay_lr=5e-6,
+        wrist_camera_dropout_prob=1.0,
+        rtc_training_max_delay=4,
+        text_tokenizer_name=TOKENIZER_PATH,
+        input_features=ordered_inputs,
+        output_features={ACTION: p_feats[ACTION]},
+    )
+    cfg.set_dataset_feature_metadata(ds_meta.features)
+    with torch.device("cuda"):
+        policy = PI05Policy(cfg, dataset_meta=ds_meta)
+
+    try:
+        # 1. Differential LR param groups cover 100% of trainable params with exact 0.2x VLM ratio
+        param_groups = policy.get_optim_params()
+        assert isinstance(param_groups, list) and len(param_groups) == 2
+        assert param_groups[0]["lr"] == pytest.approx(5e-5)
+        assert param_groups[1]["lr"] == pytest.approx(1e-5)
+        grouped_ids = {id(p) for g in param_groups for p in g["params"]}
+        trainable_ids = {id(p) for p in policy.parameters() if p.requires_grad}
+        assert grouped_ids == trainable_ids
+        opt = cfg.get_optimizer_preset().build(param_groups)
+        sched = cfg.get_scheduler_preset().build(opt, num_training_steps=100)
+        for _ in range(50):
+            opt.step()
+            sched.step()
+        assert opt.param_groups[1]["lr"] == pytest.approx(opt.param_groups[0]["lr"] * 0.2, rel=1e-5)
+
+        # 2. depth_rgb_key resolves index 1 (NOT 0!) and wrist dropout masks indices 0 & 2 in train(), never in eval()
+        batch = _make_gpu_batch(bsize=2, chunk_size=8)
+        present = [k for k in cfg.image_features if k in batch]
+        assert policy._resolve_depth_rgb_camera(present) == (1, "observation.images.head_left")
+        assert policy._resolve_wrist_camera_indices(present) == [0, 2]
+
+        policy.train()
+        imgs_tr, masks_tr = policy._preprocess_images(batch)
+        assert not masks_tr[0].any() and not masks_tr[2].any()
+        assert masks_tr[1].all()  # head_left NEVER dropped!
+        assert imgs_tr[0].eq(-1.0).all() and imgs_tr[2].eq(-1.0).all()
+
+        policy.eval()
+        _, masks_ev = policy._preprocess_images(batch)
+        assert all(m.all() for m in masks_ev)
+
+        # 3. Split anchor_xyz + anchor_size + anchor_active loss + depth at non-zero head index + RTC
+        policy.train()
+        policy.zero_grad(set_to_none=True)
+        loss, ldict = policy.forward(batch)
+        assert torch.isfinite(loss)
+        for k in (
+            "loss",
+            "loss_fm",
+            "loss_robot",
+            "loss_anchor_xyz",
+            "loss_anchor_size",
+            "loss_anchor_active",
+            "loss_depth",
+        ):
+            assert k in ldict and math.isfinite(ldict[k]), f"Missing or non-finite {k}"
+        loss.backward()
+
+        # Pure inactive batch gives zero grad to BOTH anchor_xyz [16:19] and anchor_size [19:22]
+        batch_inact = _make_gpu_batch(
+            bsize=1, chunk_size=8, inactive_mask=torch.ones(1, 8, dtype=torch.bool, device="cuda")
+        )
+        policy.zero_grad(set_to_none=True)
+        loss_i, ldict_i = policy.forward(batch_inact)
+        assert ldict_i["loss_anchor_xyz"] == 0.0
+        assert ldict_i["loss_anchor_size"] == 0.0
+        loss_i.backward()
+        assert float(policy.model.action_out_proj.bias.grad[16:22].abs().max().item()) == 0.0
+    finally:
+        del policy
+        torch.cuda.empty_cache()

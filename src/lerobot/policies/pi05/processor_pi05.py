@@ -14,7 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,11 +60,52 @@ _GEOMETRIC_TRANSFORM_TYPES = frozenset(
 def _has_anchor_outputs(config: PI05Config) -> bool:
     if (
         getattr(config, "anchor_dim_slice", None) is not None
+        or getattr(config, "anchor_size_dim_slice", None) is not None
         or getattr(config, "anchor_active_dim", None) is not None
     ):
         return True
     action_names = getattr(config, "action_feature_names", None) or []
     return any("anchor" in str(name).lower() for name in action_names)
+
+
+def _infer_robot_action_dim(config: PI05Config) -> int:
+    starts: list[int] = []
+    anchor_dim_slice = getattr(config, "anchor_dim_slice", None)
+    if anchor_dim_slice is not None:
+        starts.append(int(anchor_dim_slice[0]))
+    anchor_size_dim_slice = getattr(config, "anchor_size_dim_slice", None)
+    if anchor_size_dim_slice is not None:
+        starts.append(int(anchor_size_dim_slice[0]))
+    anchor_active_dim = getattr(config, "anchor_active_dim", None)
+    if anchor_active_dim is not None:
+        starts.append(int(anchor_active_dim))
+    return min(starts) if starts else 16
+
+
+def set_processor_training(pipeline: Any, mode: bool = True) -> None:
+    """Toggle training-only behavior on processor steps that support ``set_training``."""
+    for step in getattr(pipeline, "steps", ()):
+        setter = getattr(step, "set_training", None)
+        if callable(setter):
+            setter(mode)
+
+
+@contextmanager
+def processor_eval_mode(pipeline: Any) -> Iterator[None]:
+    """Temporarily disable training-only processor augmentations (e.g. state dropout/noise)."""
+    steps = getattr(pipeline, "steps", ())
+    prev_states = [
+        (step, bool(step.training))
+        for step in steps
+        if callable(getattr(step, "set_training", None)) and hasattr(step, "training")
+    ]
+    for step, _ in prev_states:
+        step.set_training(False)
+    try:
+        yield
+    finally:
+        for step, prev in prev_states:
+            step.set_training(prev)
 
 
 def _with_anchor_excluded(exclude_joints: Sequence[str] | None, config: PI05Config) -> list[str]:
@@ -131,16 +173,45 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
     # Set from `PI05Config.use_proprioceptive_memory`; stock PI0.5 keeps it in the prompt.
     include_state_in_prompt: bool = True
     state_dropout_prob: float = 0.0
+    state_joint_dropout_prob: float = 0.0
     state_dropout_preserve_from_dim: int | None = None
+    state_joint_noise_std: float = 0.0
+    # Runtime-only training switch: never serialized, defaults to False on deserialization
+    # so offline/held-out evaluation with ground-truth actions never leaks dropout or noise.
+    _training: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.state_dropout_prob <= 1.0:
             raise ValueError(f"state_dropout_prob must be in [0.0, 1.0], got {self.state_dropout_prob}")
+        if not 0.0 <= self.state_joint_dropout_prob <= 1.0:
+            raise ValueError(
+                f"state_joint_dropout_prob must be in [0.0, 1.0], got {self.state_joint_dropout_prob}"
+            )
+        if self.state_dropout_prob + self.state_joint_dropout_prob > 1.0 + 1e-9:
+            raise ValueError(
+                "state_dropout_prob + state_joint_dropout_prob must be <= 1.0, got "
+                f"{self.state_dropout_prob} + {self.state_joint_dropout_prob}"
+            )
         if self.state_dropout_preserve_from_dim is not None and self.state_dropout_preserve_from_dim < 0:
             raise ValueError(
                 "state_dropout_preserve_from_dim must be non-negative or None, "
                 f"got {self.state_dropout_preserve_from_dim}"
             )
+        if self.state_joint_dropout_prob > 0.0 and (
+            self.state_dropout_preserve_from_dim is None or self.state_dropout_preserve_from_dim <= 0
+        ):
+            raise ValueError(
+                "state_joint_dropout_prob > 0 requires state_dropout_preserve_from_dim > 0."
+            )
+        if self.state_joint_noise_std < 0.0:
+            raise ValueError(f"state_joint_noise_std must be >= 0.0, got {self.state_joint_noise_std}")
+
+    @property
+    def training(self) -> bool:
+        return self._training
+
+    def set_training(self, mode: bool = True) -> None:
+        self._training = bool(mode)
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         transition = transition.copy()
@@ -161,10 +232,19 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
         # TODO: check if this necessary
         state = deepcopy(state)
 
-        apply_dropout = self.state_dropout_prob > 0.0 and transition.get(TransitionKey.ACTION) is not None
-        drop_flags = [
-            bool(apply_dropout and np.random.random() < self.state_dropout_prob) for _ in range(len(tasks))
-        ]
+        # Strictly gate dropout & noise on explicit training mode (never ACTION presence)
+        # so held-out evaluation and deserialized checkpoints remain deterministic and clean.
+        is_train = self._training
+        apply_dropout = is_train and (self.state_dropout_prob > 0.0 or self.state_joint_dropout_prob > 0.0)
+        # 0 = keep full State:, 1 = full SLA dropout (omit State:), 2 = drop joints & emit Force:
+        drop_modes = [0] * len(tasks)
+        if apply_dropout:
+            draws = np.random.random(len(tasks))
+            for i, u in enumerate(draws):
+                if u < self.state_dropout_prob:
+                    drop_modes[i] = 1
+                elif u < self.state_dropout_prob + self.state_joint_dropout_prob:
+                    drop_modes[i] = 2
 
         discretized_states = None
         if self.include_state_in_prompt:
@@ -173,21 +253,36 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
             prompt_state = state[:, -1] if state.ndim == 3 else state
             if prompt_state.ndim == 1:
                 prompt_state = prompt_state.unsqueeze(0)
-            state_np: np.ndarray = np.clip(prompt_state.detach().float().cpu().numpy(), -1.0, 1.0)
-            if apply_dropout and self.state_dropout_preserve_from_dim is not None:
-                for i, dropped in enumerate(drop_flags):
-                    if dropped and i < state_np.shape[0]:
-                        state_np[i, : self.state_dropout_preserve_from_dim] = 0.0
+            state_np: np.ndarray = prompt_state.detach().float().cpu().numpy().copy()
+            if is_train and self.state_joint_noise_std > 0.0:
+                noise_end = (
+                    min(self.state_dropout_preserve_from_dim, state_np.shape[1])
+                    if self.state_dropout_preserve_from_dim is not None
+                    else state_np.shape[1]
+                )
+                if noise_end > 0:
+                    for i, mode in enumerate(drop_modes):
+                        if mode == 0 and i < state_np.shape[0]:
+                            state_np[i, :noise_end] += np.random.normal(
+                                0.0, self.state_joint_noise_std, size=noise_end
+                            )
+            state_np = np.clip(state_np, -1.0, 1.0)
             discretized_states = np.asarray(np.digitize(state_np, bins=np.linspace(-1, 1, 256 + 1)[:-1])) - 1
             discretized_states = np.clip(discretized_states, 0, 255)
 
         full_prompts = []
         for i, task in enumerate(tasks):
             cleaned_text = task.strip().replace("_", " ").replace("\n", " ")
-            if discretized_states is None or (
-                drop_flags[i] and self.state_dropout_preserve_from_dim is None
-            ):
+            mode = drop_modes[i]
+            if discretized_states is None or mode == 1:
                 full_prompt = f"Task: {cleaned_text};\nAction: "
+            elif mode == 2:
+                preserve_from = self.state_dropout_preserve_from_dim
+                if preserve_from is None or preserve_from >= discretized_states.shape[1]:
+                    full_prompt = f"Task: {cleaned_text};\nAction: "
+                else:
+                    force_str = " ".join(map(str, discretized_states[i, preserve_from:]))
+                    full_prompt = f"Task: {cleaned_text}, Force: {force_str};\nAction: "
             else:
                 state_str = " ".join(map(str, discretized_states[i]))
                 full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
@@ -206,7 +301,9 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
             "task_key": self.task_key,
             "include_state_in_prompt": self.include_state_in_prompt,
             "state_dropout_prob": self.state_dropout_prob,
+            "state_joint_dropout_prob": self.state_joint_dropout_prob,
             "state_dropout_preserve_from_dim": self.state_dropout_preserve_from_dim,
+            "state_joint_noise_std": self.state_joint_noise_std,
         }
 
     def transform_features(
@@ -322,11 +419,14 @@ def make_pi05_pre_post_processors(
 
     steps = make_default_policy_processor_steps(config, dataset_stats)
 
-    anchor_dim_slice = getattr(config, "anchor_dim_slice", None)
-    anchor_active_dim = getattr(config, "anchor_active_dim", None)
+    anchor_enabled = _has_anchor_outputs(config) and (
+        getattr(config, "anchor_dim_slice", None) is not None
+        or getattr(config, "anchor_size_dim_slice", None) is not None
+        or getattr(config, "anchor_active_dim", None) is not None
+    )
     split_anchor_step = SplitAnchorActionPostprocessorStep(
-        enabled=(anchor_dim_slice is not None or anchor_active_dim is not None),
-        robot_action_dim=(anchor_dim_slice[0] if anchor_dim_slice is not None else 16),
+        enabled=anchor_enabled,
+        robot_action_dim=_infer_robot_action_dim(config),
     )
 
     # OpenPI order: raw → relative → normalize → model → unnormalize → absolute
@@ -341,7 +441,9 @@ def make_pi05_pre_post_processors(
             max_state_dim=config.max_state_dim,
             include_state_in_prompt=not config.use_proprioceptive_memory,
             state_dropout_prob=getattr(config, "state_dropout_prob", 0.0),
+            state_joint_dropout_prob=getattr(config, "state_joint_dropout_prob", 0.0),
             state_dropout_preserve_from_dim=getattr(config, "state_dropout_preserve_from_dim", None),
+            state_joint_noise_std=getattr(config, "state_joint_noise_std", 0.0),
         ),
         TokenizerProcessorStep(
             tokenizer_name=config.text_tokenizer_name,
@@ -387,10 +489,12 @@ def make_pi05_pre_post_processors_from_pretrained(
     state_step_ov.setdefault("max_state_dim", config.max_state_dim)
     state_step_ov.setdefault("include_state_in_prompt", not config.use_proprioceptive_memory)
     state_step_ov.setdefault("state_dropout_prob", getattr(config, "state_dropout_prob", 0.0))
+    state_step_ov.setdefault("state_joint_dropout_prob", getattr(config, "state_joint_dropout_prob", 0.0))
     state_step_ov.setdefault(
         "state_dropout_preserve_from_dim",
         getattr(config, "state_dropout_preserve_from_dim", None),
     )
+    state_step_ov.setdefault("state_joint_noise_std", getattr(config, "state_joint_noise_std", 0.0))
     pre_overrides["pi05_prepare_state_tokenizer_processor_step"] = state_step_ov
 
     tok_ov = dict(pre_overrides.get("tokenizer_processor", {}))
@@ -450,9 +554,12 @@ def make_pi05_pre_post_processors_from_pretrained(
                 step.__post_init__()
 
     anchor_dim_slice = getattr(config, "anchor_dim_slice", None)
+    anchor_size_dim_slice = getattr(config, "anchor_size_dim_slice", None)
     anchor_active_dim = getattr(config, "anchor_active_dim", None)
-    anchor_enabled = anchor_dim_slice is not None or anchor_active_dim is not None
-    robot_action_dim = anchor_dim_slice[0] if anchor_dim_slice is not None else 16
+    anchor_enabled = (
+        anchor_dim_slice is not None or anchor_size_dim_slice is not None or anchor_active_dim is not None
+    )
+    robot_action_dim = _infer_robot_action_dim(config)
     anchor_ov = post_overrides.get("pi05_split_anchor_action_postprocessor_step", {})
 
     existing_split_steps = [

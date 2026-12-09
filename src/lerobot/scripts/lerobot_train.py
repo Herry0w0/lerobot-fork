@@ -42,6 +42,7 @@ if TYPE_CHECKING:
     from accelerate import Accelerator
 
 import torch
+import numpy as np
 from termcolor import colored
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
@@ -163,6 +164,97 @@ def _make_image_augmentation(
         compile_model=image_transforms.gpu_compile,
         seed=None if cfg.seed is None else cfg.seed + process_index,
     )
+
+
+def _set_processor_training(pipeline: Any, mode: bool) -> None:
+    """Toggle training-only behavior on processor steps that implement ``set_training``."""
+    for step in getattr(pipeline, "steps", ()):
+        setter = getattr(step, "set_training", None)
+        if callable(setter):
+            setter(mode)
+
+
+@contextmanager
+def _processor_eval_mode(pipeline: Any) -> Iterator[None]:
+    """Temporarily switch stateful/stochastic processor steps to eval mode."""
+    steps = getattr(pipeline, "steps", ())
+    prev_states = [
+        (step, bool(step.training))
+        for step in steps
+        if callable(getattr(step, "set_training", None)) and hasattr(step, "training")
+    ]
+    for step, _ in prev_states:
+        step.set_training(False)
+    try:
+        yield
+    finally:
+        for step, prev in prev_states:
+            step.set_training(prev)
+
+
+def _select_stratified_eval_indices(
+    task_arr: np.ndarray,
+    episode_arr: np.ndarray | None,
+    max_eval_samples: int,
+) -> list[int]:
+    """Select up to ``max_eval_samples`` indices evenly strided across tasks and episodes."""
+    unique_tasks = sorted(set(task_arr.tolist()))
+    if not unique_tasks or max_eval_samples <= 0:
+        return []
+
+    base_per_task, rem_tasks = divmod(max_eval_samples, len(unique_tasks))
+    selected: list[int] = []
+    for task_i, t in enumerate(unique_tasks):
+        task_quota = base_per_task + (1 if task_i < rem_tasks else 0)
+        if task_quota <= 0:
+            task_quota = 1
+        task_frames = (task_arr == t).nonzero()[0]
+        if len(task_frames) <= task_quota:
+            selected.extend(task_frames.tolist())
+            continue
+
+        if episode_arr is None:
+            pos = np.linspace(0, len(task_frames) - 1, task_quota, dtype=np.int64)
+            selected.extend(task_frames[pos].tolist())
+            continue
+
+        ep_ids = episode_arr[task_frames]
+        unique_eps = sorted(set(ep_ids.tolist()))
+        ep_groups = [task_frames[ep_ids == ep] for ep in unique_eps]
+        total_len = sum(len(g) for g in ep_groups)
+
+        # Allocate proportional quotas across episodes (guaranteeing >= 1 per episode when possible)
+        if task_quota >= len(ep_groups):
+            quotas = [1] * len(ep_groups)
+            remaining = task_quota - len(ep_groups)
+            if remaining > 0:
+                raw_extra = [remaining * (len(g) / total_len) for g in ep_groups]
+                floors = [min(len(g) - 1, int(x)) for g, x in zip(ep_groups, raw_extra, strict=True)]
+                for i, f in enumerate(floors):
+                    quotas[i] += f
+                leftover = task_quota - sum(quotas)
+                frac_order = sorted(
+                    range(len(ep_groups)),
+                    key=lambda i: (raw_extra[i] - int(raw_extra[i]), len(ep_groups[i])),
+                    reverse=True,
+                )
+                for i in frac_order:
+                    if leftover <= 0:
+                        break
+                    if quotas[i] < len(ep_groups[i]):
+                        quotas[i] += 1
+                        leftover -= 1
+            for grp, q in zip(ep_groups, quotas, strict=True):
+                if len(grp) <= q:
+                    selected.extend(grp.tolist())
+                else:
+                    pos = np.linspace(0, len(grp) - 1, q, dtype=np.int64)
+                    selected.extend(grp[pos].tolist())
+        else:
+            pos = np.linspace(0, len(task_frames) - 1, task_quota, dtype=np.int64)
+            selected.extend(task_frames[pos].tolist())
+
+    return sorted(selected)
 
 
 def _preprocess_dataset_batch(
@@ -506,15 +598,18 @@ def make_dataloaders(
             )
             eval_ds = torch.utils.data.Subset(eval_dataset, valid_frames)
         if cfg.max_eval_samples > 0 and hasattr(eval_dataset, "hf_dataset"):
-            task_arr = eval_dataset.hf_dataset.data.column("task_index").to_numpy()
+            table = eval_dataset.hf_dataset.data
+            task_arr = table.column("task_index").to_numpy()
+            ep_arr = (
+                table.column("episode_index").to_numpy()
+                if "episode_index" in table.column_names
+                else None
+            )
             if valid_frames is not None:
                 task_arr = task_arr[valid_frames]
-            unique_tasks = sorted(set(task_arr.tolist()))
-            per_task = max(1, cfg.max_eval_samples // len(unique_tasks))
-            selected: list[int] = []
-            for t in unique_tasks:
-                frames = (task_arr == t).nonzero()[0][:per_task]
-                selected.extend(frames.tolist())
+                if ep_arr is not None:
+                    ep_arr = ep_arr[valid_frames]
+            selected = _select_stratified_eval_indices(task_arr, ep_arr, cfg.max_eval_samples)
             eval_ds = torch.utils.data.Subset(eval_ds, selected)
 
         eval_collate_fn = lerobot_collate_fn if dataset.meta.has_language_columns else None
@@ -616,6 +711,20 @@ def train(cfg: TrainPipelineConfig) -> None:
     )
     # validate() guarantees exactly one of `policy` / `reward_model` is set.
     active_cfg = cfg.trainable_config
+    if getattr(active_cfg, "spatial_supervision_mode", "none") == "metric_depth":
+        from lerobot.policies.pi05.processor_pi05 import (
+            validate_no_geometric_augmentations_for_spatial_supervision,
+        )
+
+        validate_no_geometric_augmentations_for_spatial_supervision(
+            active_cfg, cfg.dataset.image_transforms
+        )
+        if cfg.dataset.depth_output_unit != "m":
+            raise ValueError(
+                "PI05 metric depth supervision requires `dataset.depth_output_unit='m'` "
+                f"(got {cfg.dataset.depth_output_unit!r}). Pass `--dataset.depth_output_unit=m`."
+            )
+
     if isinstance(active_cfg, RewardModelConfig):
         if is_main_process():
             logging.info("Creating reward model")
@@ -726,20 +835,6 @@ def train(cfg: TrainPipelineConfig) -> None:
     if image_augmentation is not None and is_main_process():
         logging.info(f"Image transforms run on {device} for {image_augmentation.image_keys}")
 
-    if getattr(active_cfg, "spatial_supervision_mode", "none") == "metric_depth":
-        from lerobot.policies.pi05.processor_pi05 import (
-            validate_no_geometric_augmentations_for_spatial_supervision,
-        )
-
-        validate_no_geometric_augmentations_for_spatial_supervision(
-            active_cfg, cfg.dataset.image_transforms
-        )
-        if cfg.dataset.depth_output_unit != "m":
-            raise ValueError(
-                "PI05 metric depth supervision requires `dataset.depth_output_unit='m'` "
-                f"(got {cfg.dataset.depth_output_unit!r}). Pass `--dataset.depth_output_unit=m`."
-            )
-
     # Created BEFORE prepare on the unsharded parameters — accelerate's FSDP2 path requires the
     # model and optimizer in one prepare() call and rebinds the param groups itself.
     if is_main_process():
@@ -832,6 +927,7 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     dl_iter = cycle(dataloader)
     policy.train()
+    _set_processor_training(preprocessor, True)
 
     train_metrics = {
         # Per-rank loss reflects only one shard of the global batch; mean recovers the loss the
@@ -941,24 +1037,49 @@ def train(cfg: TrainPipelineConfig) -> None:
         if is_eval_step and eval_dataloader is not None:
             policy.eval()
             eval_loss_sum = 0.0
+            eval_sub_sums: dict[str, float] = {}
             n_eval_batches = 0
-            with torch.no_grad(), accelerator.autocast():
+            eval_rng_devices = [device] if device.type == "cuda" else []
+            eval_seed = (cfg.seed if cfg.seed is not None else 0) + 999_983 + accelerator.process_index
+            with (
+                _processor_eval_mode(preprocessor),
+                torch.random.fork_rng(devices=eval_rng_devices),
+                torch.no_grad(),
+                accelerator.autocast(),
+            ):
+                torch.manual_seed(eval_seed)
+                if device.type == "cuda":
+                    torch.cuda.manual_seed(eval_seed)
                 for eval_batch in eval_dataloader:
                     eval_batch = _preprocess_dataset_batch(
                         eval_batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor
                     )
-                    loss, _ = policy(eval_batch)  # __call__, so FSDP2 forward hooks run
+                    loss, eval_out = policy(eval_batch)  # __call__, so FSDP2 forward hooks run
                     eval_loss_sum += loss.item()
+                    if isinstance(eval_out, dict):
+                        for k, v in eval_out.items():
+                            if k != "loss" and isinstance(v, (int, float)) and not isinstance(v, bool):
+                                eval_sub_sums[k] = eval_sub_sums.get(k, 0.0) + float(v)
                     n_eval_batches += 1
-            eval_loss = eval_loss_sum / max(n_eval_batches, 1)
-            eval_loss = torch.tensor(eval_loss, device=device)
-            eval_loss = accelerator.reduce(eval_loss, reduction="mean").item()
+            denom = max(n_eval_batches, 1)
+            eval_loss = accelerator.reduce(
+                torch.tensor(eval_loss_sum / denom, device=device), reduction="mean"
+            ).item()
+            eval_log_dict: dict[str, float] = {"eval_loss": eval_loss}
+            for k in sorted(eval_sub_sums):
+                eval_val = accelerator.reduce(
+                    torch.tensor(eval_sub_sums[k] / denom, device=device), reduction="mean"
+                ).item()
+                eval_log_dict[f"eval_{k}"] = eval_val
             policy.train()
 
             if is_main_process():
-                logging.info(f"step {step}: eval_loss={eval_loss:.4f}")
+                sub_str = " ".join(f"{k}={v:.4f}" for k, v in eval_log_dict.items() if k != "eval_loss")
+                logging.info(
+                    f"step {step}: eval_loss={eval_loss:.4f}" + (f" ({sub_str})" if sub_str else "")
+                )
                 if trackio_logger:
-                    trackio_logger.log_dict({"eval_loss": eval_loss}, step=step, mode="eval")
+                    trackio_logger.log_dict(eval_log_dict, step=step, mode="eval")
 
         if cfg.save_checkpoint and is_saving_step:
             # Collective: every rank participates (gathers / DCP shard writes); rank-0-only file
@@ -966,18 +1087,19 @@ def train(cfg: TrainPipelineConfig) -> None:
             if is_main_process():
                 logging.info(f"Checkpoint policy after step {step}")
             checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
-            save_checkpoint(
-                checkpoint_dir=checkpoint_dir,
-                step=step,
-                cfg=cfg,
-                policy=policy,
-                optimizer=optimizer,
-                scheduler=lr_scheduler,
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
-                accelerator=accelerator,
-                ema=ema,
-            )
+            with _processor_eval_mode(preprocessor):
+                save_checkpoint(
+                    checkpoint_dir=checkpoint_dir,
+                    step=step,
+                    cfg=cfg,
+                    policy=policy,
+                    optimizer=optimizer,
+                    scheduler=lr_scheduler,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    accelerator=accelerator,
+                    ema=ema,
+                )
             if is_main_process():
                 update_last_checkpoint(checkpoint_dir)
                 if cfg.save_checkpoint_to_hub:
@@ -1002,6 +1124,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                 # other ranks wait at the barrier below) and is exactly undone afterwards, so the live
                 # weights stay in sync across ranks.
                 with (
+                    _processor_eval_mode(preprocessor),
                     ema.average_parameters(eval_policy_model) if ema is not None else nullcontext(),
                     _make_eval_envs(cfg.env, cfg.eval) as eval_env,
                     torch.no_grad(),

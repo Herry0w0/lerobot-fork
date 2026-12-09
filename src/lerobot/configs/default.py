@@ -78,6 +78,10 @@ class DatasetConfig:
     video_decoder_cache_size: int | None = None
     # Fraction of episodes held out per task for offline evaluation (0.0 = disabled).
     eval_split: float = 0.0
+    # Strategy used when splitting via eval_split: "tail" (last episodes per task) or "uniform" (evenly spaced).
+    eval_split_strategy: str = "tail"
+    # Optional explicit list of episode indices to hold out for offline evaluation (overrides eval_split).
+    eval_episodes: list[int] | None = None
     # Storage connection options (string keys and values) for Lance dataset backends.
     # Configs are logged and saved; credential-like entries are removed in __post_init__.
     storage_options: dict[str, str] | None = None
@@ -104,10 +108,24 @@ class DatasetConfig:
                 self.storage_options = {
                     key: value for key, value in self.storage_options.items() if key not in credential_keys
                 }
-        if self.eval_split != 0.0 and self.streaming:
+        if (self.eval_split != 0.0 or self.eval_episodes is not None) and self.streaming:
             raise ValueError(
-                "eval_split requires map-style datasets and is not supported with dataset.streaming=true."
+                "eval_split/eval_episodes require map-style datasets and are not supported with dataset.streaming=true."
             )
+        if self.eval_split_strategy not in ("tail", "uniform"):
+            raise ValueError(
+                f"eval_split_strategy must be 'tail' or 'uniform', got {self.eval_split_strategy!r}"
+            )
+        if self.eval_episodes is not None:
+            if len(self.eval_episodes) == 0:
+                raise ValueError("eval_episodes cannot be empty; omit or set to None to disable.")
+            if any(ep < 0 for ep in self.eval_episodes):
+                raise ValueError(
+                    f"eval_episodes indices must be non-negative, got: {[ep for ep in self.eval_episodes if ep < 0]}"
+                )
+            if len(self.eval_episodes) != len(set(self.eval_episodes)):
+                duplicates = sorted({ep for ep in self.eval_episodes if self.eval_episodes.count(ep) > 1})
+                raise ValueError(f"eval_episodes contain duplicates: {duplicates}")
         if self.depth_output_unit not in (DEPTH_METER_UNIT, DEPTH_MILLIMETER_UNIT):
             raise ValueError(
                 f"depth_output_unit must be '{DEPTH_METER_UNIT}' or '{DEPTH_MILLIMETER_UNIT}', got {self.depth_output_unit!r}"

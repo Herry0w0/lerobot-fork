@@ -84,6 +84,7 @@ def _prepare_trained_rtc_prefix(
     prev_chunk_left_over: Tensor | None,
     inference_delay: int,
     training_max_delay: int,
+    original_action_dim: int | None = None,
 ) -> tuple[Tensor | None, Tensor | None]:
     """Pad and validate a hard prefix for training-time RTC inference."""
     if prev_chunk_left_over is None or inference_delay <= 0:
@@ -124,8 +125,15 @@ def _prepare_trained_rtc_prefix(
 
     padded_prefix = torch.zeros_like(x_t)
     padded_prefix[:, :inference_delay, : previous.shape[2]] = previous[:, :inference_delay]
-    prefix_mask = torch.arange(x_t.shape[1], device=x_t.device) < inference_delay
-    prefix_mask = prefix_mask[None, :, None].expand(x_t.shape[0], -1, x_t.shape[2])
+    time_mask = torch.arange(x_t.shape[1], device=x_t.device) < inference_delay
+    if original_action_dim is not None and previous.shape[2] < original_action_dim <= x_t.shape[2]:
+        # Partial action prefix (e.g. 16D robot actions passed to a 23D robot+anchor policy):
+        # clamp supplied dims and zero-padded tail, leaving unsupplied auxiliary dims free to denoise.
+        dim_mask = torch.ones(x_t.shape[2], dtype=torch.bool, device=x_t.device)
+        dim_mask[previous.shape[2] : original_action_dim] = False
+        prefix_mask = (time_mask[None, :, None] & dim_mask[None, None, :]).expand(x_t.shape[0], -1, -1)
+    else:
+        prefix_mask = time_mask[None, :, None].expand(x_t.shape[0], -1, x_t.shape[2])
     return padded_prefix, prefix_mask
 
 
@@ -1073,11 +1081,17 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                         "RTC mode='trained' requires a checkpoint trained with "
                         "policy.rtc_training_max_delay > 0."
                     )
+                orig_action_dim = (
+                    self.config.output_features[ACTION].shape[0]
+                    if self.config.output_features and ACTION in self.config.output_features
+                    else None
+                )
                 trained_prefix, trained_prefix_mask = _prepare_trained_rtc_prefix(
                     noise,
                     kwargs.get("prev_chunk_left_over"),
                     int(kwargs.get("inference_delay") or 0),
                     training_max_delay,
+                    original_action_dim=orig_action_dim,
                 )
 
         return euler_integrate(
@@ -1178,13 +1192,21 @@ class PI05Policy(PreTrainedPolicy):
                 and isinstance(stats[config.depth_key], dict)
             ):
                 depth_stats = stats[config.depth_key]
-                max_val = _max_stat_value(depth_stats.get("max"))
                 q99_val = _max_stat_value(depth_stats.get("q99"))
-                if (max_val is not None and max_val > 100.0) or (q99_val is not None and q99_val > 20.0):
+                mean_val = _max_stat_value(depth_stats.get("mean"))
+                max_val = _max_stat_value(depth_stats.get("max"))
+                # Prefer q99/mean over raw max so sentinel invalid pixels (e.g. 65535 mm -> 65.535 m)
+                # never trigger false positives after rescale_depth_stats('m').
+                looks_mm = (
+                    (q99_val is not None and q99_val > 20.0)
+                    or (q99_val is None and mean_val is not None and mean_val > 20.0)
+                    or (q99_val is None and mean_val is None and max_val is not None and max_val > 100.0)
+                )
+                if looks_mm:
                     raise ValueError(
                         f"Depth stats for {config.depth_key!r} appear millimeter-scaled "
-                        f"(max={max_val}, q99={q99_val}); metric_depth supervision requires "
-                        "depth_output_unit='m'."
+                        f"(q99={q99_val}, mean={mean_val}, max={max_val}); metric_depth supervision "
+                        "requires depth_output_unit='m'."
                     )
 
         # Initialize the core PI05 model
@@ -1421,8 +1443,27 @@ class PI05Policy(PreTrainedPolicy):
 
         return fixed_state_dict
 
-    def get_optim_params(self) -> dict:
-        return self.parameters()
+    def get_optim_params(self) -> Any:
+        vlm_mult = float(getattr(self.config, "vlm_lr_multiplier", 1.0))
+        if math.isclose(vlm_mult, 1.0, rel_tol=0.0, abs_tol=1e-9):
+            return self.parameters()
+
+        vlm_params: list[nn.Parameter] = []
+        expert_params: list[nn.Parameter] = []
+        for name, param in self.named_parameters():
+            if not param.requires_grad:
+                continue
+            if name.startswith("model.paligemma_with_expert.paligemma."):
+                vlm_params.append(param)
+            else:
+                expert_params.append(param)
+
+        groups: list[dict[str, Any]] = []
+        if expert_params:
+            groups.append({"params": expert_params, "lr": self.config.optimizer_lr})
+        if vlm_params:
+            groups.append({"params": vlm_params, "lr": self.config.optimizer_lr * vlm_mult})
+        return groups if groups else self.parameters()
 
     def reset(self):
         """Reset internal state at the shared boundary of a batched rollout.
@@ -1469,6 +1510,68 @@ class PI05Policy(PreTrainedPolicy):
 
     def _rtc_enabled(self) -> bool:
         return self.config.rtc_config is not None and self.config.rtc_config.enabled
+
+    def _resolve_depth_rgb_camera(self, present_img_keys: list[str]) -> tuple[int, str]:
+        """Resolve (index, key) of the RGB camera paired with ``config.depth_key``."""
+        if not present_img_keys:
+            raise ValueError("No present RGB image keys available to resolve depth RGB camera.")
+
+        explicit_key = getattr(self.config, "depth_rgb_key", None)
+        if explicit_key is not None:
+            if explicit_key not in present_img_keys:
+                raise KeyError(
+                    f"Configured depth_rgb_key={explicit_key!r} not found in present image keys "
+                    f"{present_img_keys}."
+                )
+            return present_img_keys.index(explicit_key), explicit_key
+
+        depth_suffix = self.config.depth_key.split(".")[-1]
+        for idx, key in enumerate(present_img_keys):
+            if key.split(".")[-1] == depth_suffix:
+                return idx, key
+
+        if "observation.images.base_0_rgb" in present_img_keys:
+            idx = present_img_keys.index("observation.images.base_0_rgb")
+            return idx, present_img_keys[idx]
+
+        if len(present_img_keys) == 1:
+            return 0, present_img_keys[0]
+
+        raise ValueError(
+            f"Cannot unambiguously match depth_key={self.config.depth_key!r} to an RGB camera in "
+            f"{present_img_keys}. Set policy.depth_rgb_key explicitly."
+        )
+
+    def _resolve_wrist_camera_indices(self, present_img_keys: list[str]) -> list[int]:
+        """Resolve indices of wrist cameras eligible for training-only wrist dropout."""
+        protected_key: str | None = None
+        if getattr(self.config, "spatial_supervision_mode", "none") == "metric_depth":
+            _, protected_key = self._resolve_depth_rgb_camera(present_img_keys)
+        elif getattr(self.config, "depth_rgb_key", None) in present_img_keys:
+            protected_key = self.config.depth_rgb_key
+
+        explicit_wrist = getattr(self.config, "wrist_camera_keys", None)
+        if explicit_wrist is not None:
+            indices: list[int] = []
+            for key in explicit_wrist:
+                if key == protected_key:
+                    raise ValueError(
+                        f"wrist_camera_keys cannot include the depth-supervised head camera {key!r}."
+                    )
+                if key in present_img_keys:
+                    indices.append(present_img_keys.index(key))
+            return indices
+
+        wrist_tokens = ("wrist", "left_arm", "right_arm")
+        indices = [
+            idx
+            for idx, key in enumerate(present_img_keys)
+            if key != protected_key and any(tok in key.lower() for tok in wrist_tokens)
+        ]
+        # Never drop every present camera; keep at least one camera visible.
+        if len(indices) >= len(present_img_keys):
+            return []
+        return indices
 
     def _preprocess_images(self, batch: dict[str, Tensor]) -> tuple[list[Tensor], list[Tensor]]:
         """Preprocess images for the model.
@@ -1539,6 +1642,23 @@ class PI05Policy(PreTrainedPolicy):
                 mask = torch.ones(mask_shape, dtype=torch.bool, device=device)
             img_masks.append(mask)
 
+        # Training-only wrist camera dropout: mask out wrist camera tokens cleanly via img_mask=False
+        # and SigLIP padding (-1.0) so the policy relies on head RGB + depth/anchor for target selection.
+        wrist_drop_prob = float(getattr(self.config, "wrist_camera_dropout_prob", 0.0))
+        if self.training and wrist_drop_prob > 0.0 and images:
+            wrist_indices = self._resolve_wrist_camera_indices(present_img_keys)
+            if wrist_indices:
+                bsize = images[0].shape[0]
+                drop_wrist = torch.rand(bsize, device=device) < wrist_drop_prob
+                if drop_wrist.any():
+                    for idx in wrist_indices:
+                        cam_img = images[idx]
+                        cam_mask = img_masks[idx]
+                        drop_img_view = drop_wrist.view(bsize, *([1] * (cam_img.ndim - 1)))
+                        images[idx] = torch.where(drop_img_view, torch.full_like(cam_img, -1.0), cam_img)
+                        drop_mask_view = drop_wrist.view(bsize, *([1] * (cam_mask.ndim - 1)))
+                        img_masks[idx] = cam_mask & (~drop_mask_view)
+
         # Create image features not present in the batch as fully 0 padded images
         for _num_empty_cameras in range(len(missing_img_keys)):
             img = torch.ones_like(img) * -1  # Padded with -1 for SigLIP
@@ -1549,15 +1669,17 @@ class PI05Policy(PreTrainedPolicy):
         return images, img_masks
 
     def _compute_head_letterbox_mask(
-        self, batch: dict[str, Tensor], bsize: int, device: torch.device
+        self, batch: dict[str, Tensor], bsize: int, device: torch.device, head_rgb_key: str | None = None
     ) -> Tensor:
-        """Compute (B, H, W) bool letterbox valid mask for view-0 RGB camera."""
+        """Compute (B, H, W) bool letterbox valid mask for the depth-paired RGB camera."""
         target_h, target_w = self.config.image_resolution
         present_img_keys = [key for key in self.config.image_features if key in batch]
         if not present_img_keys:
             return torch.ones((bsize, target_h, target_w), dtype=torch.bool, device=device)
 
-        head_img = batch[present_img_keys[0]]
+        if head_rgb_key is None:
+            _, head_rgb_key = self._resolve_depth_rgb_camera(present_img_keys)
+        head_img = batch[head_rgb_key]
         if head_img.device != device:
             head_img = head_img.to(device)
         if head_img.dtype != torch.float32:
@@ -1715,6 +1837,7 @@ class PI05Policy(PreTrainedPolicy):
         actions = self.prepare_action(batch)
 
         anchor_dim_slice = getattr(self.config, "anchor_dim_slice", None)
+        anchor_size_dim_slice = getattr(self.config, "anchor_size_dim_slice", None)
         anchor_active_dim = getattr(self.config, "anchor_active_dim", None)
         active_mask: Tensor | None = None
         if anchor_dim_slice is not None and anchor_active_dim is not None:
@@ -1723,6 +1846,11 @@ class PI05Policy(PreTrainedPolicy):
             actions = actions.clone()
             active_mask = actions[:, :, a_act] > 0.0
             actions[:, :, a_lo:a_hi] = torch.where(active_mask.unsqueeze(-1), actions[:, :, a_lo:a_hi], 0.0)
+            if anchor_size_dim_slice is not None:
+                s_lo, s_hi = anchor_size_dim_slice
+                actions[:, :, s_lo:s_hi] = torch.where(
+                    active_mask.unsqueeze(-1), actions[:, :, s_lo:s_hi], 0.0
+                )
 
         noise = self.model.sample_noise(actions.shape, actions.device)
         time = self.model.sample_time(actions.shape[0], actions.device)
@@ -1788,10 +1916,15 @@ class PI05Policy(PreTrainedPolicy):
                 raise ValueError(
                     f"Anchor indices ({a_lo}, {a_hi}, active={a_act}) exceed action dim {original_action_dim}"
                 )
+            if anchor_size_dim_slice is not None and anchor_size_dim_slice[1] > original_action_dim:
+                raise ValueError(
+                    f"anchor_size_dim_slice {anchor_size_dim_slice} exceeds action dim {original_action_dim}"
+                )
             if reduction not in {"mean", "none"}:
                 raise ValueError(f"Unsupported loss reduction: {reduction!r}")
 
             anchor_xyz_loss_weight = float(getattr(self.config, "anchor_xyz_loss_weight", 1.0))
+            anchor_size_loss_weight = float(getattr(self.config, "anchor_size_loss_weight", 1.0))
             anchor_active_loss_weight = float(getattr(self.config, "anchor_active_loss_weight", 1.0))
             step_valid = (
                 ~loss_mask
@@ -1802,10 +1935,16 @@ class PI05Policy(PreTrainedPolicy):
 
             valid_3d = step_valid.unsqueeze(-1).expand_as(losses).clone()
             valid_3d[:, :, a_lo:a_hi] = (step_valid & active_mask).unsqueeze(-1)
+            if anchor_size_dim_slice is not None:
+                s_lo, s_hi = anchor_size_dim_slice
+                valid_3d[:, :, s_lo:s_hi] = (step_valid & active_mask).unsqueeze(-1)
             loss_per_dim = (losses * valid_3d).sum(dim=(0, 1)) / valid_3d.sum(dim=(0, 1)).clamp(min=1)
 
             weight_3d = valid_3d.to(dtype=losses.dtype)
             weight_3d[:, :, a_lo:a_hi] = weight_3d[:, :, a_lo:a_hi] * anchor_xyz_loss_weight
+            if anchor_size_dim_slice is not None:
+                s_lo, s_hi = anchor_size_dim_slice
+                weight_3d[:, :, s_lo:s_hi] = weight_3d[:, :, s_lo:s_hi] * anchor_size_loss_weight
             weight_3d[:, :, a_act] = weight_3d[:, :, a_act] * anchor_active_loss_weight
 
             if reduction == "none":
@@ -1815,8 +1954,14 @@ class PI05Policy(PreTrainedPolicy):
 
             step_valid_f = step_valid.to(dtype=losses.dtype)
             active_valid_f = (step_valid & active_mask).to(dtype=losses.dtype)
-            loss_robot = (losses[:, :, :a_lo] * step_valid_f.unsqueeze(-1)).sum() / (
-                step_valid_f.sum() * max(a_lo, 1)
+            robot_dim_mask = torch.ones(original_action_dim, dtype=torch.bool, device=losses.device)
+            robot_dim_mask[a_lo:a_hi] = False
+            if anchor_size_dim_slice is not None:
+                robot_dim_mask[anchor_size_dim_slice[0] : anchor_size_dim_slice[1]] = False
+            robot_dim_mask[a_act] = False
+            num_robot_dims = max(int(robot_dim_mask.sum().item()), 1)
+            loss_robot = (losses[:, :, robot_dim_mask] * step_valid_f.unsqueeze(-1)).sum() / (
+                step_valid_f.sum() * num_robot_dims
             ).clamp(min=1.0)
             loss_anchor_xyz = (losses[:, :, a_lo:a_hi] * active_valid_f.unsqueeze(-1)).sum() / (
                 active_valid_f.sum() * (a_hi - a_lo)
@@ -1831,6 +1976,12 @@ class PI05Policy(PreTrainedPolicy):
                 "loss_anchor_active": float(loss_anchor_active.detach().item()),
                 "loss_fm": float((fm_loss.mean() if reduction == "none" else fm_loss).detach().item()),
             }
+            if anchor_size_dim_slice is not None:
+                s_lo, s_hi = anchor_size_dim_slice
+                loss_anchor_size = (losses[:, :, s_lo:s_hi] * active_valid_f.unsqueeze(-1)).sum() / (
+                    active_valid_f.sum() * (s_hi - s_lo)
+                ).clamp(min=1.0)
+                loss_dict["loss_anchor_size"] = float(loss_anchor_size.detach().item())
         else:
             if loss_mask is None:
                 loss_per_dim = losses.mean(dim=(0, 1))
@@ -1850,7 +2001,10 @@ class PI05Policy(PreTrainedPolicy):
             bsize = losses.shape[0]
             image_h, image_w = self.config.image_resolution
             num_head_tokens = (image_h // 14) * (image_w // 14)
-            h_head = tapped_prefix[:, :num_head_tokens, :]
+            present_img_keys = [key for key in self.config.image_features if key in batch]
+            head_cam_idx, head_rgb_key = self._resolve_depth_rgb_camera(present_img_keys)
+            token_start = head_cam_idx * num_head_tokens
+            h_head = tapped_prefix[:, token_start : token_start + num_head_tokens, :]
 
             depth_raw = batch[self.config.depth_key].to(device=h_head.device, dtype=torch.float32)
             if depth_raw.ndim == 3:
@@ -1879,8 +2033,10 @@ class PI05Policy(PreTrainedPolicy):
             depth_224, depth_lb_mask = resize_with_pad_torch(
                 depth_raw, image_h, image_w, mode="nearest", clamp=False, return_valid_mask=True
             )
-            head_letterbox_mask = self._compute_head_letterbox_mask(batch, bsize=bsize, device=h_head.device)
-            head_img_mask = img_masks[0]
+            head_letterbox_mask = self._compute_head_letterbox_mask(
+                batch, bsize=bsize, device=h_head.device, head_rgb_key=head_rgb_key
+            )
+            head_img_mask = img_masks[head_cam_idx]
             if head_img_mask.ndim == 2:
                 head_img_mask = head_img_mask[:, -1]
             head_img_mask = head_img_mask.to(device=h_head.device, dtype=torch.bool)

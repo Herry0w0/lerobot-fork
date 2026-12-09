@@ -110,6 +110,7 @@ class PI05Config(PreTrainedConfig):
 
     # Optimizer settings: see openpi `AdamW`
     optimizer_lr: float = 2.5e-5  # see openpi `CosineDecaySchedule: peak_lr`
+    vlm_lr_multiplier: float = 1.0  # Relative LR scale for PaliGemma VLM + SigLIP vision tower
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
     optimizer_eps: float = 1e-8
     optimizer_weight_decay: float = 0.01
@@ -128,6 +129,7 @@ class PI05Config(PreTrainedConfig):
     spatial_capture_layer: int = 12  # 0-indexed PaliGemma Gemma-2B block index (0..17)
     spatial_loss_weight: float = 0.25
     depth_key: str = "observation.depths.head_left"
+    depth_rgb_key: str | None = None  # Explicit RGB camera key paired with depth_key
     depth_valid_min_m: float = 0.05
     depth_valid_max_m: float = 5.0
     depth_huber_delta: float = 0.2
@@ -135,19 +137,31 @@ class PI05Config(PreTrainedConfig):
 
     # Joint flow-matching visual anchor prediction (e.g. 23D = 16D robot + xyz[3] + size[3] + active[1])
     anchor_dim_slice: tuple[int, int] | None = None
+    anchor_size_dim_slice: tuple[int, int] | None = None
     anchor_active_dim: int | None = None
     anchor_xyz_loss_weight: float = 1.0
+    anchor_size_loss_weight: float = 1.0
     anchor_active_loss_weight: float = 1.0
 
-    # Training-only state dropout (SLA-style, optionally preserving trailing F/T dims)
+    # Training-only state regularization (SLA-style hierarchical dropout + joint noise)
     state_dropout_prob: float = 0.0
+    state_joint_dropout_prob: float = 0.0
     state_dropout_preserve_from_dim: int | None = None
+    state_joint_noise_std: float = 0.0
+
+    # Training-only wrist camera dropout (masks wrist camera tokens via attention mask)
+    wrist_camera_dropout_prob: float = 0.0
+    wrist_camera_keys: list[str] | None = None
 
     # Populated from dataset metadata so depth maps never enter SigLIP
     _depth_feature_keys: set[str] = field(default_factory=set, init=False, repr=False)
 
     def _ensure_anchor_excluded_from_relative(self) -> None:
-        has_anchor_cfg = self.anchor_dim_slice is not None or self.anchor_active_dim is not None
+        has_anchor_cfg = (
+            self.anchor_dim_slice is not None
+            or self.anchor_size_dim_slice is not None
+            or self.anchor_active_dim is not None
+        )
         has_anchor_names = any("anchor" in str(name).lower() for name in (self.action_feature_names or []))
         if (has_anchor_cfg or has_anchor_names) and not any(
             str(joint).lower() == "anchor" for joint in self.relative_exclude_joints
@@ -216,8 +230,15 @@ class PI05Config(PreTrainedConfig):
                     "spatial gradients flow through SigLIP."
                 )
 
+        if self.vlm_lr_multiplier <= 0.0:
+            raise ValueError(f"vlm_lr_multiplier must be > 0, got {self.vlm_lr_multiplier}")
+
         if (self.anchor_dim_slice is None) != (self.anchor_active_dim is None):
             raise ValueError("anchor_dim_slice and anchor_active_dim must be both set or both None")
+        if self.anchor_size_dim_slice is not None and (
+            self.anchor_dim_slice is None or self.anchor_active_dim is None
+        ):
+            raise ValueError("anchor_size_dim_slice requires both anchor_dim_slice and anchor_active_dim")
         if self.anchor_dim_slice is not None and self.anchor_active_dim is not None:
             if len(self.anchor_dim_slice) != 2:
                 raise ValueError(f"anchor_dim_slice must be a 2-tuple (lo, hi), got {self.anchor_dim_slice}")
@@ -234,8 +255,30 @@ class PI05Config(PreTrainedConfig):
                 raise ValueError(
                     f"anchor_active_dim ({self.anchor_active_dim}) must be outside anchor_dim_slice [{lo}, {hi})"
                 )
+            if self.anchor_size_dim_slice is not None:
+                if len(self.anchor_size_dim_slice) != 2:
+                    raise ValueError(
+                        f"anchor_size_dim_slice must be a 2-tuple (lo, hi), got {self.anchor_size_dim_slice}"
+                    )
+                s_lo, s_hi = self.anchor_size_dim_slice
+                if not 0 <= s_lo < s_hi <= self.max_action_dim:
+                    raise ValueError(
+                        f"anchor_size_dim_slice {(s_lo, s_hi)} must satisfy "
+                        f"0 <= lo < hi <= max_action_dim ({self.max_action_dim})"
+                    )
+                if not (s_hi <= lo or hi <= s_lo):
+                    raise ValueError(
+                        f"anchor_size_dim_slice {(s_lo, s_hi)} overlaps anchor_dim_slice {(lo, hi)}"
+                    )
+                if s_lo <= self.anchor_active_dim < s_hi:
+                    raise ValueError(
+                        f"anchor_active_dim ({self.anchor_active_dim}) must be outside "
+                        f"anchor_size_dim_slice [{s_lo}, {s_hi})"
+                    )
         if self.anchor_xyz_loss_weight < 0.0:
             raise ValueError(f"anchor_xyz_loss_weight must be >= 0, got {self.anchor_xyz_loss_weight}")
+        if self.anchor_size_loss_weight < 0.0:
+            raise ValueError(f"anchor_size_loss_weight must be >= 0, got {self.anchor_size_loss_weight}")
         if self.anchor_active_loss_weight < 0.0:
             raise ValueError(
                 f"anchor_active_loss_weight must be >= 0, got {self.anchor_active_loss_weight}"
@@ -243,6 +286,15 @@ class PI05Config(PreTrainedConfig):
 
         if not 0.0 <= self.state_dropout_prob <= 1.0:
             raise ValueError(f"state_dropout_prob must be in [0.0, 1.0], got {self.state_dropout_prob}")
+        if not 0.0 <= self.state_joint_dropout_prob <= 1.0:
+            raise ValueError(
+                f"state_joint_dropout_prob must be in [0.0, 1.0], got {self.state_joint_dropout_prob}"
+            )
+        if self.state_dropout_prob + self.state_joint_dropout_prob > 1.0 + 1e-9:
+            raise ValueError(
+                "state_dropout_prob + state_joint_dropout_prob must be <= 1.0, got "
+                f"{self.state_dropout_prob} + {self.state_joint_dropout_prob}"
+            )
         if (
             self.state_dropout_preserve_from_dim is not None
             and not 0 <= self.state_dropout_preserve_from_dim <= self.max_state_dim
@@ -250,6 +302,20 @@ class PI05Config(PreTrainedConfig):
             raise ValueError(
                 f"state_dropout_preserve_from_dim ({self.state_dropout_preserve_from_dim}) must be in "
                 f"[0, {self.max_state_dim}]"
+            )
+        if self.state_joint_dropout_prob > 0.0 and (
+            self.state_dropout_preserve_from_dim is None or self.state_dropout_preserve_from_dim <= 0
+        ):
+            raise ValueError(
+                "state_joint_dropout_prob > 0 requires state_dropout_preserve_from_dim > 0 "
+                "(e.g. 16 to drop 16D robot joints while preserving trailing 6D wrist forces)."
+            )
+        if self.state_joint_noise_std < 0.0:
+            raise ValueError(f"state_joint_noise_std must be >= 0, got {self.state_joint_noise_std}")
+
+        if not 0.0 <= self.wrist_camera_dropout_prob <= 1.0:
+            raise ValueError(
+                f"wrist_camera_dropout_prob must be in [0.0, 1.0], got {self.wrist_camera_dropout_prob}"
             )
 
         self._ensure_anchor_excluded_from_relative()

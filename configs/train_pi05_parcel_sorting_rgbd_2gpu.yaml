@@ -1,0 +1,167 @@
+# Dual-GPU (2x RTX 6000D, GPU 1 & GPU 2) training config for Pi0.5 with:
+# - Training-only block-12 metric depth supervision (head_left RGBD)
+# - 23D joint flow-matching robot action (16D) + 7D visual anchor (xyz[3] + size[3] + active[1])
+# - 22D proprioceptive + causal gravity-tared wrist force state with hierarchical SLA-style dropout & joint noise
+# - Training-only mild wrist camera dropout (p=0.10) + GPU photometric augmentation (zero geometric distortion)
+# - Standard training-time RTC (max_delay=8) for async real-robot deployment
+# - Differential VLM/Expert LR (0.2x VLM / 1.0x Expert & Depth Head) + EMA (decay=0.999)
+# - Fair map-style per-frame uniform train sampling + stratified 6-episode uniform eval every 500 steps
+
+dataset:
+  repo_id: local/parcel_sorting_left_conveyor_v1_view_22s_23a_rgbd
+  root: /mnt/data3/jiangxirui/datasets/views/parcel_sorting_left_conveyor_v1_view_22s_23a_rgbd
+  depth_output_unit: m
+  streaming: false
+  use_imagenet_stats: true
+  # Stratified 6-episode held-out eval split (~5.72% frames):
+  #   ep 12: empty-table stop (213 frames, 0 parcels, anchor_active=0)
+  #   ep 23: early 2-parcel (656 frames)
+  #   ep 45: early-mid 3-parcel (846 frames)
+  #   ep 66: mid 4-parcel (1014 frames)
+  #   ep 86: mid-late 5-parcel long sequence (1504 frames)
+  #   ep 109: late short 2-parcel (563 frames)
+  eval_episodes: [12, 23, 45, 66, 86, 109]
+  image_transforms:
+    enable: true
+    backend: gpu
+    gpu_compile: true
+    gpu_chunk_size: 32
+    max_num_transforms: 3
+    random_order: true
+    tfs:
+      brightness:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          brightness: [0.8, 1.2]
+      contrast:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          contrast: [0.8, 1.2]
+      saturation:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          saturation: [0.6, 1.4]
+      hue:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          hue: [-0.04, 0.04]
+      sharpness:
+        weight: 1.0
+        type: SharpnessJitter
+        kwargs:
+          sharpness: [0.5, 1.5]
+      # Explicitly disable default affine transform so RGB stays pixel-aligned with head_left depth.
+      affine:
+        weight: 0.0
+        type: RandomAffine
+        kwargs:
+          degrees: [0.0, 0.0]
+
+rename_map:
+  observation.images.head_left: observation.images.base_0_rgb
+  observation.images.left_arm: observation.images.left_wrist_0_rgb
+  observation.images.right_arm: observation.images.right_wrist_0_rgb
+
+policy:
+  path: /mnt/data3/jiangxirui/models/pretrained/pi05_base
+  device: cuda
+  dtype: bfloat16
+  push_to_hub: false
+  gradient_checkpointing: true
+  compile_model: false
+
+  # Action & relative-action contract (dataset meta/stats.json == stats_rel.json)
+  chunk_size: 50
+  n_action_steps: 50
+  use_relative_actions: true
+  relative_exclude_joints: [gripper, anchor]
+
+  # Standard training-time RTC (async real-robot deployment)
+  rtc_training_max_delay: 8
+
+  # Training-only metric depth supervision tapped at PaliGemma block 12
+  spatial_supervision_mode: metric_depth
+  spatial_capture_layer: 12
+  spatial_loss_weight: 0.25
+  depth_key: observation.depths.head_left
+  depth_rgb_key: observation.images.base_0_rgb
+  depth_valid_min_m: 0.05
+  depth_valid_max_m: 5.0
+  depth_huber_delta: 0.2
+  depth_silog_weight: 0.5
+
+  # Joint 7D visual anchor prediction (motor-first weighting)
+  anchor_dim_slice: [16, 19]
+  anchor_size_dim_slice: [19, 22]
+  anchor_active_dim: 22
+  anchor_xyz_loss_weight: 0.5
+  anchor_size_loss_weight: 0.25
+  anchor_active_loss_weight: 1.0
+
+  # Anti-state-shortcut & anti-blind-grasp regularization (training-only)
+  state_dropout_prob: 0.25
+  state_joint_dropout_prob: 0.25
+  state_dropout_preserve_from_dim: 16
+  state_joint_noise_std: 0.02
+  wrist_camera_dropout_prob: 0.10
+  wrist_camera_keys:
+    - observation.images.left_wrist_0_rgb
+    - observation.images.right_wrist_0_rgb
+
+  # Optimizer & cosine schedule preset (Expert/Depth=5e-5 -> 5e-6, VLM/SigLIP=1e-5 -> 1e-6)
+  optimizer_lr: 5.0e-5
+  vlm_lr_multiplier: 0.2
+  optimizer_betas: [0.9, 0.95]
+  optimizer_eps: 1.0e-8
+  optimizer_weight_decay: 0.01
+  optimizer_grad_clip_norm: 1.0
+  scheduler_warmup_steps: 1000
+  scheduler_decay_steps: 30000
+  scheduler_decay_lr: 5.0e-6
+
+use_policy_training_preset: true
+
+ema:
+  type: constant
+  decay: 0.999
+
+parallelism:
+  dp_replicate: 2
+  dp_shard: 1
+
+accelerator:
+  mixed_precision: bf16
+  gradient_accumulation:
+    steps: 1
+  ddp:
+    find_unused_parameters: true
+
+# Global batch size = 16 * 2 GPUs * 1 grad_accum = 32 (~2,470 steps/epoch on 79,034 train frames -> ~12.1 epochs)
+batch_size: 16
+steps: 30000
+num_workers: 6
+prefetch_factor: 4
+persistent_workers: true
+dataloader_multiprocessing_context: spawn
+seed: 1000
+tf32: true
+
+log_freq: 50
+eval_steps: 500
+max_eval_samples: 512
+env_eval_freq: 0
+save_checkpoint: true
+save_freq: 5000
+
+output_dir: /mnt/data3/jiangxirui/train_outputs/pi05_parcel_sorting_rgbd_2gpu
+job_name: pi05_parcel_sorting_rgbd_2gpu
+
+trackio:
+  enable: true
+  project: parcel_sorting_pi05_rgbd
+  disable_artifact: true
+  capture_console: true

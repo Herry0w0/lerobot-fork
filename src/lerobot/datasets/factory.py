@@ -18,6 +18,7 @@ import math
 from pprint import pformat
 from typing import Literal, cast
 
+import numpy as np
 import torch
 
 from lerobot.configs import PreTrainedConfig
@@ -228,40 +229,72 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
 def make_train_eval_datasets(
     cfg: TrainPipelineConfig,
 ) -> tuple[LeRobotDataset | StreamingLeRobotDataset, LeRobotDataset | None]:
-    """Create train and optional eval datasets by splitting episodes based on eval_split.
+    """Create train and optional eval datasets by splitting episodes via eval_episodes or eval_split.
 
-    The last ceil(n_episodes * eval_split) episodes per task are held out for evaluation.
-    If eval_split == 0.0, returns (full_dataset, None).
+    When ``cfg.dataset.eval_episodes`` is set, those exact episode indices are held out for evaluation.
+    Otherwise, ``ceil(n_episodes * eval_split)`` episodes per task are held out using either the
+    ``"tail"`` (default) or ``"uniform"`` (evenly spaced) strategy. If both are unset, returns
+    ``(full_dataset, None)``.
     """
     full_dataset = make_dataset(cfg)
 
-    if cfg.dataset.eval_split == 0.0:
+    if cfg.dataset.eval_episodes is None and cfg.dataset.eval_split == 0.0:
         return full_dataset, None
 
     base_episodes = (
         full_dataset.episodes if full_dataset.episodes is not None else list(range(full_dataset.num_episodes))
     )
 
-    episode_tasks = full_dataset.meta.episodes["tasks"]
-    task_to_episodes: dict[str, list[int]] = {}
-    for ep_idx in base_episodes:
-        task_key = episode_tasks[ep_idx][0] if episode_tasks[ep_idx] else ""
-        task_to_episodes.setdefault(task_key, []).append(ep_idx)
+    if cfg.dataset.eval_episodes is not None:
+        base_set = set(base_episodes)
+        missing = [ep for ep in cfg.dataset.eval_episodes if ep not in base_set]
+        if missing:
+            raise ValueError(
+                f"eval_episodes {missing} are not present in the active dataset episodes ({len(base_episodes)} total)."
+            )
+        eval_set = set(cfg.dataset.eval_episodes)
+        eval_episodes = list(cfg.dataset.eval_episodes)
+        train_episodes = [ep for ep in base_episodes if ep not in eval_set]
+        split_desc = f"explicit eval_episodes={eval_episodes}"
+    else:
+        episode_tasks = full_dataset.meta.episodes["tasks"]
+        task_to_episodes: dict[str, list[int]] = {}
+        for ep_idx in base_episodes:
+            task_key = episode_tasks[ep_idx][0] if episode_tasks[ep_idx] else ""
+            task_to_episodes.setdefault(task_key, []).append(ep_idx)
 
-    train_episodes, eval_episodes = [], []
-    for eps in task_to_episodes.values():
-        n_eval = math.ceil(len(eps) * cfg.dataset.eval_split)
-        train_episodes.extend(eps[: len(eps) - n_eval])
-        eval_episodes.extend(eps[len(eps) - n_eval :])
+        train_episodes, eval_episodes = [], []
+        for eps in task_to_episodes.values():
+            n_eval = math.ceil(len(eps) * cfg.dataset.eval_split)
+            if cfg.dataset.eval_split_strategy == "uniform":
+                chosen_pos = sorted(
+                    {int(round(p)) for p in np.linspace(0, len(eps) - 1, min(n_eval, len(eps)))}
+                )
+                if len(chosen_pos) < min(n_eval, len(eps)):
+                    for pos in range(len(eps)):
+                        if pos not in chosen_pos:
+                            chosen_pos.append(pos)
+                            if len(chosen_pos) == min(n_eval, len(eps)):
+                                break
+                    chosen_pos.sort()
+                chosen_set = set(chosen_pos)
+                train_episodes.extend(ep for idx, ep in enumerate(eps) if idx not in chosen_set)
+                eval_episodes.extend(eps[idx] for idx in chosen_pos)
+            else:
+                train_episodes.extend(eps[: len(eps) - n_eval])
+                eval_episodes.extend(eps[len(eps) - n_eval :])
+        split_desc = (
+            f"eval_split={cfg.dataset.eval_split}, strategy={cfg.dataset.eval_split_strategy!r}, "
+            f"{len(task_to_episodes)} tasks"
+        )
 
     if not train_episodes:
         raise ValueError(
-            f"eval_split={cfg.dataset.eval_split} leaves 0 training episodes from {len(base_episodes)} total."
+            f"Eval holdout ({split_desc}) leaves 0 training episodes from {len(base_episodes)} total."
         )
 
     logger.info(
-        f"Train/eval split: {len(train_episodes)} train, {len(eval_episodes)} eval "
-        f"(eval_split={cfg.dataset.eval_split}, {len(task_to_episodes)} tasks)"
+        f"Train/eval split: {len(train_episodes)} train, {len(eval_episodes)} eval ({split_desc})"
     )
 
     delta_timestamps = resolve_delta_timestamps(cfg.trainable_config, full_dataset.meta, cfg.rename_map)
