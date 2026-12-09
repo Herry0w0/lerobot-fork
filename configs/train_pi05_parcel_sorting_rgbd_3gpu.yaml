@@ -154,6 +154,7 @@ tf32: true
 
 log_freq: 50
 eval_steps: 500
+eval_action_steps: 2500
 max_eval_samples: 504
 env_eval_freq: 0
 save_checkpoint: true

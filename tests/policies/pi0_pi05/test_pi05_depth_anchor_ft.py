@@ -1372,3 +1372,167 @@ def test_gpu_split_anchor_weights_differential_lr_depth_rgb_key_and_wrist_dropou
     finally:
         del policy
         torch.cuda.empty_cache()
+
+
+def test_physical_eval_23d_exact_metrics_postprocessor_recombine_and_ema(tmp_path: Path):
+    from contextlib import nullcontext
+
+    from lerobot.common.physical_eval import (
+        append_physical_eval_record,
+        compute_physical_batch_sums,
+        run_physical_action_eval,
+    )
+    from lerobot.configs.default import DatasetConfig
+    from lerobot.configs.train import TrainPipelineConfig
+    from lerobot.optim.ema import EMA, ConstantEMAConfig
+
+    # 1. Exact numeric checks on synthetic (B=2, H=6, D=23) with active, inactive, and padded frames
+    state = torch.zeros(2, 22)
+    state[:, :7] = 1.0  # left arm initial pose
+    state[:, 8:15] = -0.5  # right arm initial pose
+
+    target = torch.zeros(2, 6, 23)
+    target[:, :, :7] = 1.0
+    target[:, :, 7] = 0.08
+    target[:, :, 8:15] = -0.5
+    target[:, :, 15] = 0.02
+    # Sample 0: active frames (0..3 valid, 4..5 padded with garbage)
+    target[0, :4, 16:19] = torch.tensor([0.50, 0.10, 0.90])
+    target[0, :4, 19:22] = torch.tensor([0.20, 0.15, 0.10])
+    target[0, :4, 22] = 1.0
+    target[0, 4:, :] = 999.0  # padded tail garbage -> MUST be excluded!
+    # Sample 1: empty-table inactive episode (all 6 frames valid, gt_active=0)
+    target[1, :, 16:22] = 999.0  # inactive anchor garbage -> MUST be excluded from xyz/size cm!
+    target[1, :, 22] = 0.0
+
+    pred = target.clone()
+    pred[0, 4:, :] = -999.0
+    pred[1, :, 16:22] = -999.0
+    # Inject exact known errors:
+    pred[:, :, :7] = target[:, :, :7] + 0.10   # left arm MAE = 0.10 rad, first_jump = 0.10
+    pred[:, :, 8:15] = target[:, :, 8:15] - 0.20  # right arm MAE = 0.20 rad, first_jump = 0.20
+    pred[:, :, 7] = target[:, :, 7] + 0.004    # gripper MAE = 4 mm
+    pred[:, :, 15] = target[:, :, 15] - 0.006  # gripper MAE = 6 mm -> mean = 5 mm
+    # Anchor 3D Euclidean error = sqrt(0.03^2 + 0.04^2 + 0^2) = 0.05 m = 5.0 cm
+    pred[0, :4, 16] = target[0, :4, 16] + 0.03
+    pred[0, :4, 17] = target[0, :4, 17] + 0.04
+    # Anchor size MAE = mean(0.01, 0.02, 0.03) = 0.02 m = 2.0 cm
+    pred[0, :4, 19] = target[0, :4, 19] + 0.01
+    pred[0, :4, 20] = target[0, :4, 20] + 0.02
+    pred[0, :4, 21] = target[0, :4, 21] + 0.03
+    # Active acc: 4/4 active right, 5/6 inactive right (1 false positive on empty table)
+    pred[0, :4, 22] = 0.9
+    pred[1, :5, 22] = 0.1
+    pred[1, 5, 22] = 0.8
+
+    is_pad = torch.zeros(2, 6, dtype=torch.bool)
+    is_pad[0, 4:] = True
+
+    sums = compute_physical_batch_sums(
+        pred,
+        target,
+        state,
+        is_pad,
+        action_names=ACTION_NAMES_23,
+        state_names=STATE_NAMES_22,
+        anchor_dim_slice=(16, 19),
+        anchor_size_dim_slice=(19, 22),
+        anchor_active_dim=22,
+    )
+    res = {k: s / c for k, (s, c) in sums.items()}
+    assert res["phys/arm_left_mae_rad"] == pytest.approx(0.10, abs=1e-5)
+    assert res["phys/arm_right_mae_rad"] == pytest.approx(0.20, abs=1e-5)
+    assert res["phys/arm_mae_rad"] == pytest.approx(0.15, abs=1e-5)
+    assert res["phys/gripper_mae_mm"] == pytest.approx(5.0, abs=1e-4)
+    assert res["phys/first_jump_arm_rad"] == pytest.approx(0.15, abs=1e-5)
+    assert res["phys/step_delta_arm_rad"] == pytest.approx(0.0, abs=1e-5)
+    assert res["phys/anchor_xyz_err_cm"] == pytest.approx(5.0, abs=1e-4)
+    assert res["phys/anchor_size_mae_cm"] == pytest.approx(2.0, abs=1e-4)
+    assert res["phys/anchor_active_acc"] == pytest.approx(9.0 / 10.0, abs=1e-6)
+    assert res["phys/anchor_inactive_acc"] == pytest.approx(5.0 / 6.0, abs=1e-6)
+
+    # 2. End-to-end run_physical_action_eval with Relative/Absolute + SplitAnchor postprocessor + EMA swap
+    ds_meta = _make_ds_meta(use_galbot_cam_names=True)
+    p_feats = dataset_to_policy_features(ds_meta.features)
+    cfg = PI05Config(
+        device="cpu",
+        push_to_hub=False,
+        chunk_size=4,
+        n_action_steps=4,
+        use_relative_actions=True,
+        anchor_dim_slice=(16, 19),
+        anchor_size_dim_slice=(19, 22),
+        anchor_active_dim=22,
+        text_tokenizer_name=TOKENIZER_PATH,
+        input_features={k: v for k, v in p_feats.items() if k != ACTION},
+        output_features={ACTION: p_feats[ACTION]},
+    )
+    cfg.action_feature_names = list(ACTION_NAMES_23)
+    cfg.set_dataset_feature_metadata(ds_meta.features)
+    pre, post = make_pi05_pre_post_processors(config=cfg, dataset_stats=ds_meta.stats)
+
+    class _DummyPolicy(torch.nn.Module):
+        def __init__(self, config: PI05Config):
+            super().__init__()
+            self.config = config
+            self.offset = torch.nn.Parameter(torch.zeros(1))
+
+        def predict_action_chunk(self, batch, *, noise=None):
+            # Return normalized ground-truth action + self.offset so EMA vs live weights differ measurably
+            return batch[ACTION] + self.offset
+
+    dummy = _DummyPolicy(cfg)
+    ema = EMA(dummy, ConstantEMAConfig(decay=0.999))
+    # Live weight jumps to +10.0, while EMA stays near 0.0 -> EMA eval MUST yield ~0 error!
+    with torch.no_grad():
+        dummy.offset.fill_(10.0)
+
+    raw_state = torch.zeros(2, 22)
+    raw_state[:, :7] = 0.4
+    raw_target = torch.zeros(2, 4, 23)
+    raw_target[:, :, :7] = 0.5
+    raw_target[:, :, 16:19] = torch.tensor([0.5, 0.0, 0.9])
+    raw_target[:, :, 19:22] = torch.tensor([0.2, 0.2, 0.1])
+    raw_target[:, :, 22] = 1.0
+    fake_batch = {
+        OBS_STATE: raw_state,
+        ACTION: raw_target,
+        "task": ["sort parcel", "sort parcel"],
+    }
+    fake_acc = SimpleNamespace(
+        device=torch.device("cpu"),
+        process_index=0,
+        num_processes=1,
+        autocast=lambda: nullcontext(),
+    )
+
+    with ema.average_parameters(dummy):
+        ema_metrics = run_physical_action_eval(
+            policy=dummy,
+            eval_dataloader=[fake_batch],
+            preprocessor=pre,
+            postprocessor=post,
+            preprocess_batch_fn=pre,
+            accelerator=fake_acc,
+            action_names=ACTION_NAMES_23,
+            state_names=STATE_NAMES_22,
+            seed=42,
+        )
+    # Live parameter MUST be restored to 10.0 after EMA eval!
+    assert float(dummy.offset.item()) == pytest.approx(10.0)
+    assert ema_metrics["phys/arm_mae_rad"] == pytest.approx(0.0, abs=1e-4)
+    assert ema_metrics["phys/anchor_xyz_err_cm"] == pytest.approx(0.0, abs=1e-3)
+    assert ema_metrics["phys/anchor_active_acc"] == pytest.approx(1.0)
+
+    append_physical_eval_record(tmp_path, step=500, metrics=ema_metrics, used_ema=True)
+    lines = (tmp_path / "physical_eval_metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1 and json.loads(lines[0])["used_ema"] is True
+
+    # 3. Config validation: eval_action_steps > 0 requires eval_split or eval_episodes
+    with pytest.raises(ValueError, match="eval_action_steps"):
+        TrainPipelineConfig(
+            dataset=DatasetConfig(repo_id="local/dummy"),
+            policy=PI05Config(device="cpu", push_to_hub=False),
+            output_dir=tmp_path / "bad_eval",
+            eval_action_steps=500,
+        ).validate()

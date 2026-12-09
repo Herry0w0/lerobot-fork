@@ -48,6 +48,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from tqdm import tqdm
 
+from lerobot.common.physical_eval import append_physical_eval_record, run_physical_action_eval
 from lerobot.common.trackio_utils import TrackioLogger
 from lerobot.common.train_utils import (
     get_step_checkpoint_dir,
@@ -1011,6 +1012,9 @@ def train(cfg: TrainPipelineConfig) -> None:
         is_saving_step = should_save_checkpoint(step, cfg.save_freq, cfg.steps)
         is_env_eval_step = cfg.env_eval_freq > 0 and step % cfg.env_eval_freq == 0
         is_eval_step = cfg.eval_steps > 0 and step % cfg.eval_steps == 0
+        is_eval_action_step = cfg.eval_action_steps > 0 and (
+            step % cfg.eval_action_steps == 0 or step == cfg.steps
+        )
 
         if is_log_step:
             # Collective reduce must run on every rank, before the main-process gate below.
@@ -1080,6 +1084,42 @@ def train(cfg: TrainPipelineConfig) -> None:
                 )
                 if trackio_logger:
                     trackio_logger.log_dict(eval_log_dict, step=step, mode="eval")
+
+        if is_eval_action_step and eval_dataloader is not None:
+            eval_policy_model = accelerator.unwrap_model(policy)
+            state_feat = dataset.meta.features.get("observation.state") or {}
+            action_feat = dataset.meta.features.get("action") or {}
+            raw_state_names = state_feat.get("names")
+            raw_action_names = getattr(eval_policy_model.config, "action_feature_names", None) or action_feat.get(
+                "names"
+            )
+            state_names_list = list(raw_state_names) if isinstance(raw_state_names, (list, tuple)) else None
+            action_names_list = list(raw_action_names) if isinstance(raw_action_names, (list, tuple)) else None
+            with (
+                _processor_eval_mode(preprocessor),
+                ema.average_parameters(eval_policy_model) if ema is not None else nullcontext(),
+            ):
+                phys_metrics = run_physical_action_eval(
+                    policy=eval_policy_model,
+                    eval_dataloader=eval_dataloader,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    preprocess_batch_fn=lambda b: _preprocess_dataset_batch(
+                        b, dataset.meta.camera_keys, cfg.rename_map, preprocessor
+                    ),
+                    accelerator=accelerator,
+                    action_names=action_names_list,
+                    state_names=state_names_list,
+                    seed=cfg.seed if cfg.seed is not None else 0,
+                )
+            policy.train()
+            if is_main_process() and phys_metrics:
+                ema_tag = " [EMA]" if ema is not None else ""
+                summary = " ".join(f"{k}={v:.4f}" for k, v in sorted(phys_metrics.items()))
+                logging.info(f"step {step}: physical_eval{ema_tag} {summary}")
+                append_physical_eval_record(cfg.output_dir, step, phys_metrics, used_ema=ema is not None)
+                if trackio_logger:
+                    trackio_logger.log_dict(phys_metrics, step=step, mode="eval")
 
         if cfg.save_checkpoint and is_saving_step:
             # Collective: every rank participates (gathers / DCP shard writes); rank-0-only file

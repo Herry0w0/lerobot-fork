@@ -172,9 +172,12 @@ class TrainPipelineConfig(HubMixin):
     # Run policy in the simulation environment every N steps to measure reward/success (0 = disabled).
     env_eval_freq: int = 20_000
     log_freq: int = 200  # 0 or negative disables periodic logging
-    # Compute eval loss on held-out episodes every N steps (0 = disabled). Requires eval_split > 0.
+    # Compute eval loss on held-out episodes every N steps (0 = disabled). Requires eval_split > 0 or eval_episodes.
     eval_steps: int = 0
-    # Cap on total eval samples, split uniformly across tasks (0 = use all held-out data).
+    # Run full denoising inference + postprocessing on held-out eval split every N steps (and at final step)
+    # to log physical-space action/anchor MAE & continuity metrics using EMA weights when enabled (0 = disabled).
+    eval_action_steps: int = 0
+    # Cap on total eval samples, split uniformly across tasks/episodes (0 = use all held-out data).
     max_eval_samples: int = 0
     tolerance_s: float = 1e-4
     save_checkpoint: bool = True
@@ -370,9 +373,13 @@ class TrainPipelineConfig(HubMixin):
                 "Use image_transforms.backend='dataloader' to augment in the DataLoader workers."
             )
 
-        if self.eval_steps > 0 and self.dataset.eval_split == 0.0 and not self.dataset.eval_episodes:
+        if (
+            (self.eval_steps > 0 or self.eval_action_steps > 0)
+            and self.dataset.eval_split == 0.0
+            and not self.dataset.eval_episodes
+        ):
             raise ValueError(
-                "eval_steps > 0 requires dataset.eval_split > 0.0 or dataset.eval_episodes to hold out eval data."
+                "eval_steps > 0 or eval_action_steps > 0 requires dataset.eval_split > 0.0 or dataset.eval_episodes to hold out eval data."
             )
 
         # Remote runs auto-generate the repo_id in submit_to_hf (the policy may only be
