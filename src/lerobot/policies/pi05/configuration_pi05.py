@@ -15,10 +15,11 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 
-from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
+from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig, is_depth_map
 from lerobot.optim import AdamWConfig, CosineDecayWithWarmupSchedulerConfig
 from lerobot.utils.constants import ACTION, OBS_IMAGES, OBS_STATE
 
@@ -122,6 +123,37 @@ class PI05Config(PreTrainedConfig):
     scheduler_decay_steps: int = 30_000
     scheduler_decay_lr: float = 2.5e-6
 
+    # Training-only spatial / metric depth supervision
+    spatial_supervision_mode: str = "none"  # "none" or "metric_depth"
+    spatial_capture_layer: int = 12  # 0-indexed PaliGemma Gemma-2B block index (0..17)
+    spatial_loss_weight: float = 0.25
+    depth_key: str = "observation.depths.head_left"
+    depth_valid_min_m: float = 0.05
+    depth_valid_max_m: float = 5.0
+    depth_huber_delta: float = 0.2
+    depth_silog_weight: float = 0.5
+
+    # Joint flow-matching visual anchor prediction (e.g. 23D = 16D robot + xyz[3] + size[3] + active[1])
+    anchor_dim_slice: tuple[int, int] | None = None
+    anchor_active_dim: int | None = None
+    anchor_xyz_loss_weight: float = 1.0
+    anchor_active_loss_weight: float = 1.0
+
+    # Training-only state dropout (SLA-style, optionally preserving trailing F/T dims)
+    state_dropout_prob: float = 0.0
+    state_dropout_preserve_from_dim: int | None = None
+
+    # Populated from dataset metadata so depth maps never enter SigLIP
+    _depth_feature_keys: set[str] = field(default_factory=set, init=False, repr=False)
+
+    def _ensure_anchor_excluded_from_relative(self) -> None:
+        has_anchor_cfg = self.anchor_dim_slice is not None or self.anchor_active_dim is not None
+        has_anchor_names = any("anchor" in str(name).lower() for name in (self.action_feature_names or []))
+        if (has_anchor_cfg or has_anchor_names) and not any(
+            str(joint).lower() == "anchor" for joint in self.relative_exclude_joints
+        ):
+            self.relative_exclude_joints = [*self.relative_exclude_joints, "anchor"]
+
     def __post_init__(self):
         super().__post_init__()
 
@@ -152,8 +184,99 @@ class PI05Config(PreTrainedConfig):
         if self.memory_temporal_attention_every < 1:
             raise ValueError("memory_temporal_attention_every must be at least 1")
 
+        if self.spatial_supervision_mode not in {"none", "metric_depth"}:
+            raise ValueError(
+                f"Invalid spatial_supervision_mode: {self.spatial_supervision_mode!r}. "
+                "Expected 'none' or 'metric_depth'."
+            )
+        if not 0 <= self.spatial_capture_layer < 18:
+            raise ValueError(
+                f"spatial_capture_layer must satisfy 0 <= layer < 18, got {self.spatial_capture_layer}"
+            )
+        if self.spatial_loss_weight < 0.0:
+            raise ValueError(f"spatial_loss_weight must be >= 0, got {self.spatial_loss_weight}")
+        if not 0.0 < self.depth_valid_min_m < self.depth_valid_max_m:
+            raise ValueError(
+                "depth_valid_min_m and depth_valid_max_m must satisfy 0 < min < max, "
+                f"got ({self.depth_valid_min_m}, {self.depth_valid_max_m})"
+            )
+        if self.depth_huber_delta <= 0.0:
+            raise ValueError(f"depth_huber_delta must be > 0, got {self.depth_huber_delta}")
+        if self.depth_silog_weight < 0.0:
+            raise ValueError(f"depth_silog_weight must be >= 0, got {self.depth_silog_weight}")
+        if self.spatial_supervision_mode != "none":
+            if self.train_expert_only:
+                raise ValueError(
+                    "spatial_supervision_mode != 'none' requires train_expert_only=False so "
+                    "spatial gradients flow through PaliGemma."
+                )
+            if self.freeze_vision_encoder:
+                raise ValueError(
+                    "spatial_supervision_mode != 'none' requires freeze_vision_encoder=False so "
+                    "spatial gradients flow through SigLIP."
+                )
+
+        if (self.anchor_dim_slice is None) != (self.anchor_active_dim is None):
+            raise ValueError("anchor_dim_slice and anchor_active_dim must be both set or both None")
+        if self.anchor_dim_slice is not None and self.anchor_active_dim is not None:
+            if len(self.anchor_dim_slice) != 2:
+                raise ValueError(f"anchor_dim_slice must be a 2-tuple (lo, hi), got {self.anchor_dim_slice}")
+            lo, hi = self.anchor_dim_slice
+            if not 0 <= lo < hi <= self.max_action_dim:
+                raise ValueError(
+                    f"anchor_dim_slice {(lo, hi)} must satisfy 0 <= lo < hi <= max_action_dim ({self.max_action_dim})"
+                )
+            if not 0 <= self.anchor_active_dim < self.max_action_dim:
+                raise ValueError(
+                    f"anchor_active_dim ({self.anchor_active_dim}) must be in [0, {self.max_action_dim})"
+                )
+            if lo <= self.anchor_active_dim < hi:
+                raise ValueError(
+                    f"anchor_active_dim ({self.anchor_active_dim}) must be outside anchor_dim_slice [{lo}, {hi})"
+                )
+        if self.anchor_xyz_loss_weight < 0.0:
+            raise ValueError(f"anchor_xyz_loss_weight must be >= 0, got {self.anchor_xyz_loss_weight}")
+        if self.anchor_active_loss_weight < 0.0:
+            raise ValueError(
+                f"anchor_active_loss_weight must be >= 0, got {self.anchor_active_loss_weight}"
+            )
+
+        if not 0.0 <= self.state_dropout_prob <= 1.0:
+            raise ValueError(f"state_dropout_prob must be in [0.0, 1.0], got {self.state_dropout_prob}")
+        if (
+            self.state_dropout_preserve_from_dim is not None
+            and not 0 <= self.state_dropout_preserve_from_dim <= self.max_state_dim
+        ):
+            raise ValueError(
+                f"state_dropout_preserve_from_dim ({self.state_dropout_preserve_from_dim}) must be in "
+                f"[0, {self.max_state_dim}]"
+            )
+
+        self._ensure_anchor_excluded_from_relative()
+
+    def set_dataset_feature_metadata(self, ds_features: dict[str, dict[str, Any]]) -> None:
+        """Record depth keys from dataset metadata and sync state shape to the dataset."""
+        self._depth_feature_keys = {k for k, ft in ds_features.items() if is_depth_map(ft)}
+        if self.input_features is not None and OBS_STATE in ds_features:
+            shape = tuple(ds_features[OBS_STATE]["shape"])
+            self.input_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=shape)
+        self._ensure_anchor_excluded_from_relative()
+
+    @property
+    def image_features(self) -> dict[str, PolicyFeature]:
+        """RGB camera features only (exclude depth maps so they never enter SigLIP)."""
+        return {
+            key: ft
+            for key, ft in super().image_features.items()
+            if key not in self._depth_feature_keys
+            and key != self.depth_key
+            and not key.startswith("observation.depths.")
+            and not (len(ft.shape) == 3 and ft.shape[0] == 1)
+        }
+
     def validate_features(self) -> None:
         """Validate and set up input/output features."""
+        self._ensure_anchor_excluded_from_relative()
         if self.input_features is None or self.output_features is None:
             raise ValueError(
                 "input_features and output_features must be resolved (e.g. from the dataset) "

@@ -62,11 +62,16 @@ def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
     # broadcast over the action horizon. pi0/pi05 pass a 2D (B, state_dim) state and are unaffected.
     if state.ndim == 3:
         state = state[:, 0]
-    state_offset = state[..., :dims] * mask_t
+    n_shared = min(dims, state.shape[-1])
+    if dims > n_shared and bool(mask_t[n_shared:].any()):
+        raise ValueError(
+            f"Cannot apply relative offset to action dims >= state_dim ({state.shape[-1]})."
+        )
+    state_offset = state[..., :n_shared] * mask_t[:n_shared]
     if actions.ndim == 3:
         state_offset = state_offset.unsqueeze(-2)
     actions = actions.clone()
-    actions[..., :dims] -= state_offset
+    actions[..., :n_shared] -= state_offset
     return actions
 
 
@@ -91,11 +96,16 @@ def to_absolute_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
     # broadcast over the action horizon. pi0/pi05 pass a 2D (B, state_dim) state and are unaffected.
     if state.ndim == 3:
         state = state[:, 0]
-    state_offset = state[..., :dims] * mask_t
+    n_shared = min(dims, state.shape[-1])
+    if dims > n_shared and bool(mask_t[n_shared:].any()):
+        raise ValueError(
+            f"Cannot apply relative offset to action dims >= state_dim ({state.shape[-1]})."
+        )
+    state_offset = state[..., :n_shared] * mask_t[:n_shared]
     if actions.ndim == 3:
         state_offset = state_offset.unsqueeze(-2)
     actions = actions.clone()
-    actions[..., :dims] += state_offset
+    actions[..., :n_shared] += state_offset
     return actions
 
 

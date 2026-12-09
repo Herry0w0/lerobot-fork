@@ -16,6 +16,7 @@
 
 import builtins
 import logging
+import math
 from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -520,17 +521,21 @@ class PaliGemmaWithExpertModel(
         suppress_prefix_grads: bool = False,
         attention_fn: JointAttentionFn | None = None,
         norm_backend=None,
+        capture_prefix_layer: int | None = None,
     ):
         """Run the prefix, the suffix, or both streams through the joint layers.
 
         ``suppress_prefix_grads``, ``attention_fn`` and ``norm_backend`` only apply when both
-        streams are given; see :func:`compute_layer_complete`.
+        streams are given; see :func:`compute_layer_complete`. When ``capture_prefix_layer`` is
+        set (both streams required), returns ``([prefix_output, suffix_output], past_kv, tapped_prefix)``.
         """
         if adarms_cond is None:
             adarms_cond = [None, None]
         if inputs_embeds is None:
             raise ValueError("inputs_embeds must be a [prefix, suffix] pair (either entry may be None)")
         if inputs_embeds[1] is None:
+            if capture_prefix_layer is not None:
+                raise ValueError("capture_prefix_layer requires both prefix and suffix inputs_embeds")
             prefix_output = self.paligemma.model.language_model.forward(
                 inputs_embeds=inputs_embeds[0],
                 attention_mask=attention_mask,
@@ -543,6 +548,8 @@ class PaliGemmaWithExpertModel(
             prefix_output = prefix_output.last_hidden_state
             suffix_output = None
         elif inputs_embeds[0] is None:
+            if capture_prefix_layer is not None:
+                raise ValueError("capture_prefix_layer requires non-None prefix inputs_embeds")
             suffix_output = self.gemma_expert.model.forward(
                 inputs_embeds=inputs_embeds[1],
                 attention_mask=attention_mask,
@@ -566,8 +573,9 @@ class PaliGemmaWithExpertModel(
                 and self.training
             ) or (hasattr(self, "gradient_checkpointing") and self.gradient_checkpointing and self.training)
 
+            tapped_prefix: Tensor | None = None
             # Process all layers with gradient checkpointing if enabled
-            for layers in zip(paligemma_layers, gemma_expert_layers, strict=True):
+            for layer_idx, layers in enumerate(zip(paligemma_layers, gemma_expert_layers, strict=True)):
                 if use_gradient_checkpointing:
                     inputs_embeds = torch.utils.checkpoint.checkpoint(
                         compute_layer_complete,
@@ -599,6 +607,8 @@ class PaliGemmaWithExpertModel(
                         attention_fn=attention_fn,
                         norm_backend=norm_backend,
                     )
+                if capture_prefix_layer is not None and layer_idx == capture_prefix_layer:
+                    tapped_prefix = inputs_embeds[0]
 
             # final norm
             final_norms = (
@@ -630,7 +640,60 @@ class PaliGemmaWithExpertModel(
             suffix_output = outputs_embeds[1]
             prefix_past_key_values = None
 
+            if capture_prefix_layer is not None:
+                if tapped_prefix is None:
+                    raise ValueError(
+                        f"capture_prefix_layer={capture_prefix_layer} out of range [0, {len(paligemma_layers) - 1}]"
+                    )
+                return [prefix_output, suffix_output], prefix_past_key_values, tapped_prefix
+
         return [prefix_output, suffix_output], prefix_past_key_values
+
+
+def _max_stat_value(val: Any) -> float | None:
+    if val is None:
+        return None
+    t = torch.as_tensor(val, dtype=torch.float64)
+    if t.numel() == 0:
+        return None
+    finite = t[torch.isfinite(t)]
+    return float(finite.max().item()) if finite.numel() > 0 else None
+
+
+class SpatialMetricDepthHead(nn.Module):
+    """Training-only metric log-depth decoder from PaliGemma block-12 visual tokens."""
+
+    def __init__(self, in_dim: int = 2048):
+        super().__init__()
+        self.norm = nn.LayerNorm(in_dim)
+        self.proj = nn.Linear(in_dim, 512)
+        self.act = nn.GELU()
+        self.up1 = nn.Sequential(
+            nn.Conv2d(512, 128 * 4, kernel_size=3, padding=1),
+            nn.PixelShuffle(2),
+            nn.GroupNorm(8, 128),
+            nn.GELU(),
+        )
+        self.up2 = nn.Sequential(
+            nn.Conv2d(128, 64 * 4, kernel_size=3, padding=1),
+            nn.PixelShuffle(2),
+            nn.GroupNorm(8, 64),
+            nn.GELU(),
+        )
+        self.out_conv = nn.Conv2d(64, 1, kernel_size=3, padding=1)
+
+    def forward(self, prefix_visual_tokens: Tensor) -> Tensor:
+        x = prefix_visual_tokens.to(dtype=torch.float32)
+        bsize, num_tokens, _ = x.shape
+        grid_size = math.isqrt(num_tokens)
+        if grid_size * grid_size != num_tokens:
+            raise ValueError(f"Expected square spatial token grid, got num_tokens={num_tokens}")
+        x = self.act(self.proj(self.norm(x)))
+        x = x.view(bsize, grid_size, grid_size, -1).permute(0, 3, 1, 2).contiguous()
+        x = self.up1(x)
+        x = self.up2(x)
+        log_z = self.out_conv(x)
+        return log_z.clamp(min=math.log(0.01), max=math.log(20.0))
 
 
 class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
@@ -675,6 +738,11 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         self.proprio_history_proj = (
             nn.Linear(config.max_state_dim, paligemma_config.width)
             if config.use_proprioceptive_memory
+            else None
+        )
+        self.spatial_depth_head = (
+            SpatialMetricDepthHead(paligemma_config.width).to(dtype=torch.float32)
+            if getattr(config, "spatial_supervision_mode", "none") == "metric_depth"
             else None
         )
 
@@ -879,7 +947,8 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         prefix_mask: Tensor | None = None,
         states=None,
         state_masks=None,
-    ) -> Tensor:
+        return_tapped_prefix: bool = False,
+    ) -> Tensor | tuple[Tensor, Tensor]:
         """Do a full training forward pass and compute the loss."""
         x_t, u_t, model_time = make_flow_matching_inputs(
             actions, noise, time, convention=FlowConvention.NOISE_AT_ONE, prefix_mask=prefix_mask
@@ -905,7 +974,18 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         att_2d_masks_4d = self._prepare_attention_masks_4d(att_2d_masks)
 
-        def forward_func(prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond):
+        capture_layer = self.config.spatial_capture_layer if return_tapped_prefix else None
+        if capture_layer is not None:
+            (_, suffix_out), _, tapped_prefix = self.paligemma_with_expert.forward(
+                attention_mask=att_2d_masks_4d,
+                position_ids=position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, suffix_embs],
+                use_cache=False,
+                adarms_cond=[None, adarms_cond],
+                capture_prefix_layer=capture_layer,
+            )
+        else:
             (_, suffix_out), _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
                 position_ids=position_ids,
@@ -914,11 +994,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
                 use_cache=False,
                 adarms_cond=[None, adarms_cond],
             )
-            return suffix_out
-
-        suffix_out = self._apply_checkpoint(
-            forward_func, prefix_embs, suffix_embs, att_2d_masks_4d, position_ids, adarms_cond
-        )
+            tapped_prefix = None
 
         suffix_out = suffix_out[:, -self.config.chunk_size :]
         suffix_out = suffix_out.to(dtype=torch.float32)
@@ -928,7 +1004,10 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        losses = F.mse_loss(u_t, v_t, reduction="none")
+        if return_tapped_prefix:
+            return losses, tapped_prefix
+        return losses
 
     @torch.no_grad()  # see openpi `sample_actions` (slightly adapted)
     def sample_actions(
@@ -1086,6 +1165,28 @@ class PI05Policy(PreTrainedPolicy):
         config.validate_features()
         self.config = config
 
+        if getattr(config, "spatial_supervision_mode", "none") == "metric_depth":
+            dataset_meta = kwargs.get("dataset_meta")
+            stats = (
+                getattr(dataset_meta, "stats", None)
+                if dataset_meta is not None
+                else kwargs.get("dataset_stats")
+            )
+            if (
+                isinstance(stats, dict)
+                and config.depth_key in stats
+                and isinstance(stats[config.depth_key], dict)
+            ):
+                depth_stats = stats[config.depth_key]
+                max_val = _max_stat_value(depth_stats.get("max"))
+                q99_val = _max_stat_value(depth_stats.get("q99"))
+                if (max_val is not None and max_val > 100.0) or (q99_val is not None and q99_val > 20.0):
+                    raise ValueError(
+                        f"Depth stats for {config.depth_key!r} appear millimeter-scaled "
+                        f"(max={max_val}, q99={q99_val}); metric_depth supervision requires "
+                        "depth_output_unit='m'."
+                    )
+
         # Initialize the core PI05 model
         self.init_rtc_processor()
         self.model = self.model_class(config, rtc_processor=self.rtc_processor)
@@ -1157,59 +1258,58 @@ class PI05Policy(PreTrainedPolicy):
         model = cls(config, **kwargs)
 
         # Load state dict (expects keys with "model." prefix)
+        print(f"Loading model from: {pretrained_name_or_path}")
         try:
-            print(f"Loading model from: {pretrained_name_or_path}")
-            try:
-                from transformers.utils import cached_file
+            from transformers.utils import cached_file
 
-                resolved_file = cached_file(
-                    pretrained_name_or_path,
-                    "model.safetensors",
-                    cache_dir=cache_dir,
-                    force_download=force_download,
-                    token=token,
-                    revision=revision,
-                    local_files_only=local_files_only,
-                )
-                from safetensors.torch import load_file
+            resolved_file = cached_file(
+                pretrained_name_or_path,
+                "model.safetensors",
+                cache_dir=cache_dir,
+                force_download=force_download,
+                token=token,
+                revision=revision,
+                local_files_only=local_files_only,
+            )
+            if resolved_file is None:
+                raise FileNotFoundError(f"model.safetensors not found in {pretrained_name_or_path}")
+            from safetensors.torch import load_file
 
-                original_state_dict = load_file(resolved_file)
-                print("✓ Loaded state dict from model.safetensors")
-            except Exception as e:
-                print(f"Could not load state dict from remote files: {e}")
-                print("Returning model without loading pretrained weights")
-                return model
-
-            remapped_state_dict = model._convert_openpi_state_dict(original_state_dict)
-
-            # Load the remapped state dict into the model
-            missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=strict)
-
-            if missing_keys:
-                print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
-                if len(missing_keys) <= 5:
-                    for key in missing_keys:
-                        print(f"  - {key}")
-                else:
-                    for key in missing_keys[:5]:
-                        print(f"  - {key}")
-                    print(f"  ... and {len(missing_keys) - 5} more")
-
-            if unexpected_keys:
-                print(f"Unexpected keys when loading state dict: {len(unexpected_keys)} keys")
-                if len(unexpected_keys) <= 5:
-                    for key in unexpected_keys:
-                        print(f"  - {key}")
-                else:
-                    for key in unexpected_keys[:5]:
-                        print(f"  - {key}")
-                    print(f"  ... and {len(unexpected_keys) - 5} more")
-
-            if not missing_keys and not unexpected_keys:
-                print("All keys loaded successfully!")
-
+            original_state_dict = load_file(resolved_file)
+            print("✓ Loaded state dict from model.safetensors")
         except Exception as e:
-            print(f"Warning: Could not load state dict: {e}")
+            print(f"Could not load state dict from remote files: {e}")
+            print("Returning model without loading pretrained weights")
+            return model
+
+        remapped_state_dict = model._convert_openpi_state_dict(original_state_dict)
+
+        # Load the remapped state dict into the model.
+        # strict=True mismatches (missing/unexpected/shape) must propagate as RuntimeError.
+        missing_keys, unexpected_keys = model.load_state_dict(remapped_state_dict, strict=strict)
+
+        if missing_keys:
+            print(f"Missing keys when loading state dict: {len(missing_keys)} keys")
+            if len(missing_keys) <= 5:
+                for key in missing_keys:
+                    print(f"  - {key}")
+            else:
+                for key in missing_keys[:5]:
+                    print(f"  - {key}")
+                print(f"  ... and {len(missing_keys) - 5} more")
+
+        if unexpected_keys:
+            print(f"Unexpected keys when loading state dict: {len(unexpected_keys)} keys")
+            if len(unexpected_keys) <= 5:
+                for key in unexpected_keys:
+                    print(f"  - {key}")
+            else:
+                for key in unexpected_keys[:5]:
+                    print(f"  - {key}")
+                print(f"  ... and {len(unexpected_keys) - 5} more")
+
+        if not missing_keys and not unexpected_keys:
+            print("All keys loaded successfully!")
 
         return model
 
@@ -1246,6 +1346,17 @@ class PI05Policy(PreTrainedPolicy):
                 "model.proprio_history_proj.bias",
             ):
                 state_dict.setdefault(key, current[key])
+
+        depth_head = getattr(self.model, "spatial_depth_head", None)
+        if depth_head is not None:
+            current = self.state_dict()
+            for key, value in current.items():
+                if key.startswith("model.spatial_depth_head."):
+                    state_dict.setdefault(key, value)
+        else:
+            for key in list(state_dict.keys()):
+                if key.startswith("model.spatial_depth_head."):
+                    del state_dict[key]
         return state_dict
 
     def _fix_pytorch_state_dict_keys(
@@ -1437,6 +1548,35 @@ class PI05Policy(PreTrainedPolicy):
 
         return images, img_masks
 
+    def _compute_head_letterbox_mask(
+        self, batch: dict[str, Tensor], bsize: int, device: torch.device
+    ) -> Tensor:
+        """Compute (B, H, W) bool letterbox valid mask for view-0 RGB camera."""
+        target_h, target_w = self.config.image_resolution
+        present_img_keys = [key for key in self.config.image_features if key in batch]
+        if not present_img_keys:
+            return torch.ones((bsize, target_h, target_w), dtype=torch.bool, device=device)
+
+        head_img = batch[present_img_keys[0]]
+        if head_img.device != device:
+            head_img = head_img.to(device)
+        if head_img.dtype != torch.float32:
+            head_img = head_img.to(torch.float32)
+
+        if head_img.ndim == 5:
+            head_img = head_img[:, -1]
+        elif head_img.ndim == 3:
+            head_img = head_img.unsqueeze(0)
+
+        if head_img.ndim == 4 and head_img.shape[1] == 3 and head_img.shape[-1] != 3:
+            head_img = head_img.permute(0, 2, 3, 1)
+
+        if head_img.shape[1:3] != (target_h, target_w):
+            _, valid_mask = resize_with_pad_torch(head_img, target_h, target_w, return_valid_mask=True)
+            return valid_mask
+
+        return torch.ones((bsize, target_h, target_w), dtype=torch.bool, device=device)
+
     def _prepare_memory_states(self, batch: dict[str, Tensor]) -> tuple[Tensor | None, Tensor | None]:
         if not self.config.use_proprioceptive_memory:
             return None, None
@@ -1559,12 +1699,30 @@ class PI05Policy(PreTrainedPolicy):
                 - "mean": Return scalar mean loss (default, backward compatible)
                 - "none": Return per-sample losses of shape (batch_size,) for RA-BC weighting
         """
+        spatial_supervision_mode = getattr(self.config, "spatial_supervision_mode", "none")
+        if spatial_supervision_mode == "metric_depth":
+            depth_key = self.config.depth_key
+            if depth_key not in batch:
+                raise KeyError(
+                    f"Missing depth key {depth_key!r} in training batch for metric_depth supervision."
+                )
+
         # Prepare inputs
         images, img_masks = self._preprocess_images(batch)
         states, state_masks = self._prepare_memory_states(batch)
         tokens, masks = batch[f"{OBS_LANGUAGE_TOKENS}"], batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
 
         actions = self.prepare_action(batch)
+
+        anchor_dim_slice = getattr(self.config, "anchor_dim_slice", None)
+        anchor_active_dim = getattr(self.config, "anchor_active_dim", None)
+        active_mask: Tensor | None = None
+        if anchor_dim_slice is not None and anchor_active_dim is not None:
+            a_lo, a_hi = anchor_dim_slice
+            a_act = anchor_active_dim
+            actions = actions.clone()
+            active_mask = actions[:, :, a_act] > 0.0
+            actions[:, :, a_lo:a_hi] = torch.where(active_mask.unsqueeze(-1), actions[:, :, a_lo:a_hi], 0.0)
 
         noise = self.model.sample_noise(actions.shape, actions.device)
         time = self.model.sample_time(actions.shape[0], actions.device)
@@ -1576,18 +1734,34 @@ class PI05Policy(PreTrainedPolicy):
         )
 
         # Compute loss (no separate state needed for PI05)
-        losses = self.model.forward(
-            images,
-            img_masks,
-            tokens,
-            masks,
-            actions,
-            noise,
-            time,
-            prefix_mask=prefix_mask,
-            states=states,
-            state_masks=state_masks,
-        )
+        if spatial_supervision_mode == "metric_depth":
+            losses, tapped_prefix = self.model.forward(
+                images,
+                img_masks,
+                tokens,
+                masks,
+                actions,
+                noise,
+                time,
+                prefix_mask=prefix_mask,
+                states=states,
+                state_masks=state_masks,
+                return_tapped_prefix=True,
+            )
+        else:
+            losses = self.model.forward(
+                images,
+                img_masks,
+                tokens,
+                masks,
+                actions,
+                noise,
+                time,
+                prefix_mask=prefix_mask,
+                states=states,
+                state_masks=state_masks,
+            )
+            tapped_prefix = None
 
         # Truncate losses to actual action dimensions
         if self.config.output_features is None:
@@ -1607,21 +1781,163 @@ class PI05Policy(PreTrainedPolicy):
                 )
             loss_mask = actions_is_pad if loss_mask is None else loss_mask | actions_is_pad
 
-        if loss_mask is None:
-            loss_per_dim = losses.mean(dim=(0, 1))
+        if anchor_dim_slice is not None and anchor_active_dim is not None:
+            a_lo, a_hi = anchor_dim_slice
+            a_act = anchor_active_dim
+            if a_hi > original_action_dim or a_act >= original_action_dim:
+                raise ValueError(
+                    f"Anchor indices ({a_lo}, {a_hi}, active={a_act}) exceed action dim {original_action_dim}"
+                )
+            if reduction not in {"mean", "none"}:
+                raise ValueError(f"Unsupported loss reduction: {reduction!r}")
+
+            anchor_xyz_loss_weight = float(getattr(self.config, "anchor_xyz_loss_weight", 1.0))
+            anchor_active_loss_weight = float(getattr(self.config, "anchor_active_loss_weight", 1.0))
+            step_valid = (
+                ~loss_mask
+                if loss_mask is not None
+                else torch.ones(losses.shape[:2], dtype=torch.bool, device=losses.device)
+            )
+            assert active_mask is not None
+
+            valid_3d = step_valid.unsqueeze(-1).expand_as(losses).clone()
+            valid_3d[:, :, a_lo:a_hi] = (step_valid & active_mask).unsqueeze(-1)
+            loss_per_dim = (losses * valid_3d).sum(dim=(0, 1)) / valid_3d.sum(dim=(0, 1)).clamp(min=1)
+
+            weight_3d = valid_3d.to(dtype=losses.dtype)
+            weight_3d[:, :, a_lo:a_hi] = weight_3d[:, :, a_lo:a_hi] * anchor_xyz_loss_weight
+            weight_3d[:, :, a_act] = weight_3d[:, :, a_act] * anchor_active_loss_weight
+
+            if reduction == "none":
+                fm_loss = (losses * weight_3d).sum(dim=(1, 2)) / weight_3d.sum(dim=(1, 2)).clamp(min=1.0)
+            else:
+                fm_loss = (losses * weight_3d).sum() / weight_3d.sum().clamp(min=1.0)
+
+            step_valid_f = step_valid.to(dtype=losses.dtype)
+            active_valid_f = (step_valid & active_mask).to(dtype=losses.dtype)
+            loss_robot = (losses[:, :, :a_lo] * step_valid_f.unsqueeze(-1)).sum() / (
+                step_valid_f.sum() * max(a_lo, 1)
+            ).clamp(min=1.0)
+            loss_anchor_xyz = (losses[:, :, a_lo:a_hi] * active_valid_f.unsqueeze(-1)).sum() / (
+                active_valid_f.sum() * (a_hi - a_lo)
+            ).clamp(min=1.0)
+            loss_anchor_active = (losses[:, :, a_act] * step_valid_f).sum() / step_valid_f.sum().clamp(
+                min=1.0
+            )
+            loss_dict: dict[str, Any] = {
+                "loss_per_dim": loss_per_dim.detach().cpu().numpy().tolist(),
+                "loss_robot": float(loss_robot.detach().item()),
+                "loss_anchor_xyz": float(loss_anchor_xyz.detach().item()),
+                "loss_anchor_active": float(loss_anchor_active.detach().item()),
+                "loss_fm": float((fm_loss.mean() if reduction == "none" else fm_loss).detach().item()),
+            }
         else:
-            valid_mask = (~loss_mask).unsqueeze(-1).expand_as(losses)
-            loss_per_dim = (losses * valid_mask).sum(dim=(0, 1)) / valid_mask.sum(dim=(0, 1)).clamp(min=1)
-        loss_dict = {"loss_per_dim": loss_per_dim.detach().cpu().numpy().tolist()}
+            if loss_mask is None:
+                loss_per_dim = losses.mean(dim=(0, 1))
+            else:
+                valid_mask = (~loss_mask).unsqueeze(-1).expand_as(losses)
+                loss_per_dim = (losses * valid_mask).sum(dim=(0, 1)) / valid_mask.sum(dim=(0, 1)).clamp(min=1)
+            loss_dict = {"loss_per_dim": loss_per_dim.detach().cpu().numpy().tolist()}
+            fm_loss = _reduce_training_rtc_loss(losses, loss_mask, reduction=reduction)
+            if spatial_supervision_mode == "metric_depth":
+                loss_dict["loss_fm"] = float(
+                    (fm_loss.mean() if reduction == "none" else fm_loss).detach().item()
+                )
+
+        if spatial_supervision_mode == "metric_depth":
+            if self.model.spatial_depth_head is None or tapped_prefix is None:
+                raise RuntimeError("spatial_depth_head and tapped_prefix must be initialized for metric_depth")
+            bsize = losses.shape[0]
+            image_h, image_w = self.config.image_resolution
+            num_head_tokens = (image_h // 14) * (image_w // 14)
+            h_head = tapped_prefix[:, :num_head_tokens, :]
+
+            depth_raw = batch[self.config.depth_key].to(device=h_head.device, dtype=torch.float32)
+            if depth_raw.ndim == 3:
+                if bsize != 1:
+                    raise ValueError(
+                        f"Got 3D depth tensor {tuple(depth_raw.shape)} for batch size {bsize}"
+                    )
+                depth_raw = depth_raw.unsqueeze(0)
+            elif depth_raw.ndim == 5:
+                depth_raw = depth_raw[:, -1]
+            elif depth_raw.ndim != 4:
+                raise ValueError(f"Expected 3D/4D/5D depth tensor, got {tuple(depth_raw.shape)}")
+
+            if depth_raw.shape[-1] == 1 and depth_raw.shape[1] != 1:
+                depth_raw = depth_raw.permute(0, 3, 1, 2)
+            if depth_raw.shape[1] != 1:
+                raise ValueError(f"Expected 1-channel depth tensor, got {tuple(depth_raw.shape)}")
+
+            finite_depth = depth_raw[torch.isfinite(depth_raw)]
+            if finite_depth.numel() > 0 and float(finite_depth.max().item()) > 50.0:
+                raise ValueError(
+                    f"Depth tensor {self.config.depth_key!r} has max={float(finite_depth.max().item()):.2f} > 50.0; "
+                    "expected meter-scaled depth (depth_output_unit='m')."
+                )
+
+            depth_224, depth_lb_mask = resize_with_pad_torch(
+                depth_raw, image_h, image_w, mode="nearest", clamp=False, return_valid_mask=True
+            )
+            head_letterbox_mask = self._compute_head_letterbox_mask(batch, bsize=bsize, device=h_head.device)
+            head_img_mask = img_masks[0]
+            if head_img_mask.ndim == 2:
+                head_img_mask = head_img_mask[:, -1]
+            head_img_mask = head_img_mask.to(device=h_head.device, dtype=torch.bool)
+
+            valid_224 = (
+                depth_lb_mask
+                & head_letterbox_mask
+                & torch.isfinite(depth_224[:, 0])
+                & (depth_224[:, 0] > self.config.depth_valid_min_m)
+                & (depth_224[:, 0] < self.config.depth_valid_max_m)
+                & head_img_mask[:, None, None]
+            )
+
+            with torch.amp.autocast(device_type=h_head.device.type, enabled=False):
+                pred_log_z = self.model.spatial_depth_head(h_head.float())
+                target_hw = pred_log_z.shape[-2:]
+                valid_f = valid_224.unsqueeze(1).float()
+                valid_frac = F.interpolate(valid_f, size=target_hw, mode="area")
+                safe_depth_224 = torch.where(valid_224.unsqueeze(1), depth_224.float(), 0.0)
+                gt_depth_64 = F.interpolate(safe_depth_224, size=target_hw, mode="area") / valid_frac.clamp(
+                    min=1e-6
+                )
+                mask_64 = valid_frac >= 0.5
+
+                gt_log_z = torch.log(gt_depth_64.clamp(min=self.config.depth_valid_min_m))
+                diff = pred_log_z - gt_log_z
+                m_f = mask_64.float()
+                n_b = m_f.sum(dim=(1, 2, 3))
+                huber_map = F.huber_loss(
+                    pred_log_z, gt_log_z, reduction="none", delta=self.config.depth_huber_delta
+                )
+                huber_b = torch.where(
+                    n_b > 0, (huber_map * m_f).sum(dim=(1, 2, 3)) / n_b.clamp(min=1.0), 0.0
+                )
+                mean_d = (diff * m_f).sum(dim=(1, 2, 3)) / n_b.clamp(min=1.0)
+                mean_d2 = ((diff ** 2) * m_f).sum(dim=(1, 2, 3)) / n_b.clamp(min=1.0)
+                silog_b = torch.where(n_b > 0, (mean_d2 - 0.5 * (mean_d ** 2)).clamp(min=0.0), 0.0)
+                depth_loss_per_sample = torch.where(
+                    n_b > 0, huber_b + self.config.depth_silog_weight * silog_b, 0.0
+                )
+                loss_depth = depth_loss_per_sample.sum() / (n_b > 0).float().sum().clamp(min=1.0)
+
+            loss_dict["loss_depth"] = float(loss_depth.detach().item())
+            if reduction == "none":
+                loss = fm_loss + self.config.spatial_loss_weight * depth_loss_per_sample
+                loss_dict["loss"] = float(loss.mean().detach().item())
+                return loss, loss_dict
+            loss = fm_loss + self.config.spatial_loss_weight * loss_depth
+            loss_dict["loss"] = float(loss.detach().item())
+            return loss, loss_dict
 
         if reduction == "none":
-            per_sample_loss = _reduce_training_rtc_loss(losses, loss_mask, reduction="none")
-            loss_dict["loss"] = per_sample_loss.mean().item()
-            return per_sample_loss, loss_dict
+            loss_dict["loss"] = float(fm_loss.mean().detach().item())
+            return fm_loss, loss_dict
 
-        loss = _reduce_training_rtc_loss(losses, loss_mask, reduction="mean")
-        loss_dict["loss"] = loss.item()
-        return loss, loss_dict
+        loss_dict["loss"] = float(fm_loss.detach().item())
+        return fm_loss, loss_dict
 
     def _get_default_peft_targets(self) -> dict[str, Any]:
         """Return default PEFT target modules for PI0.5 fine-tuning."""

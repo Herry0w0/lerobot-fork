@@ -143,9 +143,12 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
     height: int,
     width: int,
     mode: str = "bilinear",
-) -> torch.Tensor:
+    *,
+    clamp: bool = True,
+    return_valid_mask: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """PyTorch version of resize_with_pad. Resizes an image to a target height and width without distortion
-    by padding with black. If the image is float32, it must be in the range [-1, 1].
+    by padding with black. If the image is float32 and ``clamp=True``, values are clamped to [0, 1].
 
     Padding is centered (openpi convention). For the top-left-padding variant used by
     smolvla/xvla, see :func:`resize_with_pad`.
@@ -155,9 +158,14 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
         height: Target height
         width: Target width
         mode: Interpolation mode ('bilinear', 'nearest', etc.)
+        clamp: If True (default), clamp float32 resized values to [0.0, 1.0]. Set False for
+            metric depth maps so values > 1.0 m are preserved unmodified.
+        return_valid_mask: If True, also return a boolean mask of shape (batch_size, height, width)
+            marking non-letterbox pixels as True.
 
     Returns:
-        Resized and padded tensor with same shape format as input
+        Resized and padded tensor with same shape format as input, or ``(padded_images, valid_mask)``
+        when ``return_valid_mask=True``.
     """
     # Check if input is in channels-last format [*b, h, w, c] or channels-first [*b, c, h, w]
     if images.shape[-1] <= 4:  # Assume channels-last format
@@ -189,7 +197,8 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
     if images.dtype == torch.uint8:
         resized_images = torch.round(resized_images).clamp(0, 255).to(torch.uint8)
     elif images.dtype == torch.float32:
-        resized_images = resized_images.clamp(0.0, 1.0)
+        if clamp:
+            resized_images = resized_images.clamp(0.0, 1.0)
     else:
         raise ValueError(f"Unsupported image dtype: {images.dtype}")
 
@@ -212,7 +221,12 @@ def resize_with_pad_torch(  # see openpi `resize_with_pad_torch` (exact copy)
     if channels_last:
         padded_images = padded_images.permute(0, 2, 3, 1)  # [b, c, h, w] -> [b, h, w, c]
 
-    return padded_images
+    if not return_valid_mask:
+        return padded_images
+
+    valid_mask = torch.zeros((batch_size, height, width), dtype=torch.bool, device=images.device)
+    valid_mask[:, pad_h0 : pad_h0 + resized_height, pad_w0 : pad_w0 + resized_width] = True
+    return padded_images, valid_mask
 
 
 def resize_with_pad(img: torch.Tensor, height: int, width: int, *, pad_value: float) -> torch.Tensor:

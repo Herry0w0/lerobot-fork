@@ -726,6 +726,20 @@ def train(cfg: TrainPipelineConfig) -> None:
     if image_augmentation is not None and is_main_process():
         logging.info(f"Image transforms run on {device} for {image_augmentation.image_keys}")
 
+    if getattr(active_cfg, "spatial_supervision_mode", "none") == "metric_depth":
+        from lerobot.policies.pi05.processor_pi05 import (
+            validate_no_geometric_augmentations_for_spatial_supervision,
+        )
+
+        validate_no_geometric_augmentations_for_spatial_supervision(
+            active_cfg, cfg.dataset.image_transforms
+        )
+        if cfg.dataset.depth_output_unit != "m":
+            raise ValueError(
+                "PI05 metric depth supervision requires `dataset.depth_output_unit='m'` "
+                f"(got {cfg.dataset.depth_output_unit!r}). Pass `--dataset.depth_output_unit=m`."
+            )
+
     # Created BEFORE prepare on the unsharded parameters — accelerate's FSDP2 path requires the
     # model and optimizer in one prepare() call and rebinds the param groups itself.
     if is_main_process():
