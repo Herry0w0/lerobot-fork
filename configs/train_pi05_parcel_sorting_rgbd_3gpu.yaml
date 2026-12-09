@@ -1,9 +1,9 @@
-# Dual-GPU (2x RTX 6000D, GPU 1 & GPU 2) training config for Pi0.5 with:
+# Triple-GPU (3x RTX 6000D, GPU 1, 2, 7) training config for Pi0.5 with:
 # - Training-only block-12 metric depth supervision (head_left RGBD)
 # - 23D joint flow-matching robot action (16D) + 7D visual anchor (xyz[3] + size[3] + active[1])
 # - 22D proprioceptive + causal gravity-tared wrist force state with hierarchical SLA-style dropout & joint noise
 # - Training-only mild wrist camera dropout (p=0.10) + GPU photometric augmentation (zero geometric distortion)
-# - Standard training-time RTC (max_delay=8) for async real-robot deployment
+# - Standard training-time RTC (max_delay=15 -> 500 ms @ 30 Hz, safely covering 340 ms latency + jitter)
 # - Differential VLM/Expert LR (0.2x VLM / 1.0x Expert & Depth Head) + EMA (decay=0.999)
 # - Fair map-style per-frame uniform train sampling + stratified 6-episode uniform eval every 500 steps
 
@@ -80,8 +80,8 @@ policy:
   use_relative_actions: true
   relative_exclude_joints: [gripper, anchor]
 
-  # Standard training-time RTC (async real-robot deployment)
-  rtc_training_max_delay: 8
+  # Standard training-time RTC (340 ms @ 30 Hz = 10.2 steps; 15 steps = 500 ms ceiling with jitter headroom)
+  rtc_training_max_delay: 15
 
   # Training-only metric depth supervision tapped at PaliGemma block 12
   spatial_supervision_mode: metric_depth
@@ -130,7 +130,7 @@ ema:
   decay: 0.999
 
 parallelism:
-  dp_replicate: 2
+  dp_replicate: 3
   dp_shard: 1
 
 accelerator:
@@ -140,8 +140,10 @@ accelerator:
   ddp:
     find_unused_parameters: true
 
-# Global batch size = 16 * 2 GPUs * 1 grad_accum = 32 (~2,470 steps/epoch on 79,034 train frames -> ~12.1 epochs)
-batch_size: 16
+# Global batch size = 12 * 3 GPUs * 1 grad_accum = 36 (~2,195 steps/epoch on 79,034 train frames -> ~13.7 epochs)
+# Keeps peak VRAM safely ~54-58 GiB/GPU (leaves >12 GiB headroom on GPU 7's 70 GiB free VRAM).
+# If GPU 7 frees its external 13 GiB usage, you can pass --batch_size=16 (global BS=48) and --max_eval_samples=528.
+batch_size: 12
 steps: 30000
 num_workers: 6
 prefetch_factor: 4
@@ -152,13 +154,13 @@ tf32: true
 
 log_freq: 50
 eval_steps: 500
-max_eval_samples: 512
+max_eval_samples: 504
 env_eval_freq: 0
 save_checkpoint: true
 save_freq: 5000
 
-output_dir: /mnt/data3/jiangxirui/train_outputs/pi05_parcel_sorting_rgbd_2gpu
-job_name: pi05_parcel_sorting_rgbd_2gpu
+output_dir: /mnt/data3/jiangxirui/train_outputs/pi05_parcel_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu
+job_name: pi05_parcel_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu
 
 trackio:
   enable: true
