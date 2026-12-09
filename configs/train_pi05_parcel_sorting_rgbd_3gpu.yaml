@@ -159,8 +159,8 @@ env_eval_freq: 0
 save_checkpoint: true
 save_freq: 5000
 
-output_dir: /mnt/data3/jiangxirui/train_outputs/pi05_parcel_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu
-job_name: pi05_parcel_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu
+output_dir: /mnt/data3/jiangxirui/train_outputs/pi05_parcel_sorting_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu
+job_name: pi05_parcel_sorting_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu
 
 trackio:
   enable: true
