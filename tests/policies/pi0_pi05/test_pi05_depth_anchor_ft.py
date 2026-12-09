@@ -1528,11 +1528,11 @@ def test_physical_eval_23d_exact_metrics_postprocessor_recombine_and_ema(tmp_pat
     lines = (tmp_path / "physical_eval_metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 1 and json.loads(lines[0])["used_ema"] is True
 
-    # 3. Config validation: eval_action_steps > 0 requires eval_split or eval_episodes
-    with pytest.raises(ValueError, match="eval_action_steps"):
+    # 3. Config validation: offline_physical_eval_freq > 0 requires eval_split or eval_episodes
+    with pytest.raises(ValueError, match="offline_physical_eval_freq"):
         TrainPipelineConfig(
             dataset=DatasetConfig(repo_id="local/dummy"),
             policy=PI05Config(device="cpu", push_to_hub=False),
             output_dir=tmp_path / "bad_eval",
-            eval_action_steps=500,
+            offline_physical_eval_freq=500,
         ).validate()

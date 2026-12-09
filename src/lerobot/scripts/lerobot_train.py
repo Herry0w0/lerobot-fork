@@ -1012,8 +1012,8 @@ def train(cfg: TrainPipelineConfig) -> None:
         is_saving_step = should_save_checkpoint(step, cfg.save_freq, cfg.steps)
         is_env_eval_step = cfg.env_eval_freq > 0 and step % cfg.env_eval_freq == 0
         is_eval_step = cfg.eval_steps > 0 and step % cfg.eval_steps == 0
-        is_eval_action_step = cfg.eval_action_steps > 0 and (
-            step % cfg.eval_action_steps == 0 or step == cfg.steps
+        is_offline_physical_eval_step = cfg.offline_physical_eval_freq > 0 and (
+            step % cfg.offline_physical_eval_freq == 0 or step == cfg.steps
         )
 
         if is_log_step:
@@ -1069,23 +1069,25 @@ def train(cfg: TrainPipelineConfig) -> None:
             eval_loss = accelerator.reduce(
                 torch.tensor(eval_loss_sum / denom, device=device), reduction="mean"
             ).item()
-            eval_log_dict: dict[str, float] = {"eval_loss": eval_loss}
+            eval_trackio_dict: dict[str, float] = {"loss": eval_loss}
             for k in sorted(eval_sub_sums):
                 eval_val = accelerator.reduce(
                     torch.tensor(eval_sub_sums[k] / denom, device=device), reduction="mean"
                 ).item()
-                eval_log_dict[f"eval_{k}"] = eval_val
+                eval_trackio_dict[k] = eval_val
             policy.train()
 
             if is_main_process():
-                sub_str = " ".join(f"{k}={v:.4f}" for k, v in eval_log_dict.items() if k != "eval_loss")
+                sub_str = " ".join(
+                    f"eval_{k}={v:.4f}" for k, v in eval_trackio_dict.items() if k != "loss"
+                )
                 logging.info(
                     f"step {step}: eval_loss={eval_loss:.4f}" + (f" ({sub_str})" if sub_str else "")
                 )
                 if trackio_logger:
-                    trackio_logger.log_dict(eval_log_dict, step=step, mode="eval")
+                    trackio_logger.log_dict(eval_trackio_dict, step=step, mode="eval")
 
-        if is_eval_action_step and eval_dataloader is not None:
+        if is_offline_physical_eval_step and eval_dataloader is not None:
             eval_policy_model = accelerator.unwrap_model(policy)
             state_feat = dataset.meta.features.get("observation.state") or {}
             action_feat = dataset.meta.features.get("action") or {}

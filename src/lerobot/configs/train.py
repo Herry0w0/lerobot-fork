@@ -174,9 +174,10 @@ class TrainPipelineConfig(HubMixin):
     log_freq: int = 200  # 0 or negative disables periodic logging
     # Compute eval loss on held-out episodes every N steps (0 = disabled). Requires eval_split > 0 or eval_episodes.
     eval_steps: int = 0
-    # Run full denoising inference + postprocessing on held-out eval split every N steps (and at final step)
-    # to log physical-space action/anchor MAE & continuity metrics using EMA weights when enabled (0 = disabled).
-    eval_action_steps: int = 0
+    # Custom non-official benchmark: run full denoising inference + postprocessing on the held-out eval split
+    # every N steps (and at final step) to report physical-space action/anchor MAE & continuity metrics using
+    # EMA weights when enabled (0 = disabled).
+    offline_physical_eval_freq: int = 0
     # Cap on total eval samples, split uniformly across tasks/episodes (0 = use all held-out data).
     max_eval_samples: int = 0
     tolerance_s: float = 1e-4
@@ -374,12 +375,12 @@ class TrainPipelineConfig(HubMixin):
             )
 
         if (
-            (self.eval_steps > 0 or self.eval_action_steps > 0)
+            (self.eval_steps > 0 or self.offline_physical_eval_freq > 0)
             and self.dataset.eval_split == 0.0
             and not self.dataset.eval_episodes
         ):
             raise ValueError(
-                "eval_steps > 0 or eval_action_steps > 0 requires dataset.eval_split > 0.0 or dataset.eval_episodes to hold out eval data."
+                "eval_steps > 0 or offline_physical_eval_freq > 0 requires dataset.eval_split > 0.0 or dataset.eval_episodes to hold out eval data."
             )
 
         # Remote runs auto-generate the repo_id in submit_to_hf (the policy may only be
