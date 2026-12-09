@@ -72,7 +72,10 @@ policy:
   dtype: bfloat16
   push_to_hub: false
   gradient_checkpointing: true
+  vision_bf16_autocast_training: true
   compile_model: false
+  # Verified worst-case prompt length on this dataset is 107 tokens -> 128 gives 0% truncation while cutting 72 dead pad tokens.
+  tokenizer_max_length: 128
 
   # Action & relative-action contract (dataset meta/stats.json == stats_rel.json)
   chunk_size: 50
@@ -119,8 +122,9 @@ policy:
   optimizer_eps: 1.0e-8
   optimizer_weight_decay: 0.01
   optimizer_grad_clip_norm: 1.0
-  scheduler_warmup_steps: 1000
-  scheduler_decay_steps: 30000
+  optimizer_fused: true
+  scheduler_warmup_steps: 750
+  scheduler_decay_steps: 22000
   scheduler_decay_lr: 5.0e-6
 
 use_policy_training_preset: true
@@ -141,11 +145,11 @@ accelerator:
     find_unused_parameters: true
     gradient_as_bucket_view: true
 
-# Global batch size = 12 * 3 GPUs * 1 grad_accum = 36 (~2,195 steps/epoch on 79,034 train frames -> ~13.7 epochs)
-# Keeps peak VRAM safely ~54-58 GiB/GPU (leaves >12 GiB headroom on GPU 7's 70 GiB free VRAM).
-# If GPU 7 frees its external 13 GiB usage, you can pass --batch_size=16 (global BS=48) and --max_eval_samples=528.
-batch_size: 12
-steps: 30000
+# Global batch size = 16 * 3 GPUs * 1 grad_accum = 48 (~1,647 steps/epoch on 79,034 train frames -> ~13.36 epochs at 22,000 steps).
+# Combined with vision_bf16_autocast_training=true + optimizer_fused=true + tokenizer_max_length=128 + gradient_as_bucket_view=true,
+# keeps peak VRAM safely under GPU 1/2/7 limits without torch.compile.
+batch_size: 16
+steps: 22000
 num_workers: 6
 prefetch_factor: 4
 persistent_workers: true
@@ -155,11 +159,11 @@ tf32: true
 
 log_freq: 50
 eval_steps: 500
-offline_physical_eval_freq: 2500
-max_eval_samples: 504
+offline_physical_eval_freq: 2200
+max_eval_samples: 528
 env_eval_freq: 0
 save_checkpoint: true
-save_freq: 5000
+save_freq: 4400
 
 output_dir: /mnt/data3/jiangxirui/train_outputs/pi05_parcel_sorting_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu
 job_name: pi05_parcel_sorting_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu

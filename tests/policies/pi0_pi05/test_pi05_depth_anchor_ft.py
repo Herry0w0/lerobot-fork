@@ -1536,3 +1536,81 @@ def test_physical_eval_23d_exact_metrics_postprocessor_recombine_and_ema(tmp_pat
             output_dir=tmp_path / "bad_eval",
             offline_physical_eval_freq=500,
         ).validate()
+
+
+@require_cuda
+def test_gpu_vision_bf16_autocast_training_and_fused_adamw():
+    """Verify opt-in vision_bf16_autocast_training runs SigLIP autocast in train(), keeps FP32 weights,
+    and steps cleanly with 2-group differential-LR fused AdamW."""
+    ds_meta = _make_ds_meta(use_galbot_cam_names=True)
+    p_feats = dataset_to_policy_features(ds_meta.features)
+
+    # Default stock behavior: _vision_autocast is False during train(), True during eval()
+    pol_default = _make_small_gpu_policy(
+        spatial_supervision_mode="none",
+        dtype=torch.bfloat16,
+        gradient_checkpointing=True,
+    )
+    img_cuda = torch.zeros(1, 3, 224, 224, device="cuda", dtype=torch.float32)
+    pol_default.train()
+    assert pol_default.model.paligemma_with_expert._vision_autocast(img_cuda) is False
+    pol_default.eval()
+    assert pol_default.model.paligemma_with_expert._vision_autocast(img_cuda) is True
+    del pol_default
+    torch.cuda.empty_cache()
+
+    # Opt-in vision_bf16_autocast_training=True + vlm_lr_multiplier=0.2 + optimizer_fused=True
+    cfg = PI05Config(
+        paligemma_variant="gemma_2b",
+        action_expert_variant="gemma_300m",
+        dtype=torch.bfloat16,
+        device="cuda",
+        push_to_hub=False,
+        chunk_size=8,
+        n_action_steps=8,
+        spatial_supervision_mode="metric_depth",
+        spatial_capture_layer=12,
+        spatial_loss_weight=0.25,
+        depth_key="observation.depths.head_left",
+        anchor_dim_slice=(16, 19),
+        anchor_size_dim_slice=(19, 22),
+        anchor_active_dim=22,
+        gradient_checkpointing=True,
+        vision_bf16_autocast_training=True,
+        vlm_lr_multiplier=0.2,
+        optimizer_lr=5.0e-5,
+        optimizer_fused=True,
+        text_tokenizer_name=TOKENIZER_PATH,
+        input_features={k: v for k, v in p_feats.items() if k != ACTION},
+        output_features={ACTION: p_feats[ACTION]},
+    )
+    cfg.set_dataset_feature_metadata(ds_meta.features)
+    with torch.device("cuda"):
+        policy = PI05Policy(cfg, dataset_meta=ds_meta)
+    policy.train()
+
+    # _vision_autocast enabled in train(), while stored vision weights stay float32
+    assert policy.model.paligemma_with_expert._vision_autocast(img_cuda) is True
+    assert next(policy.model.paligemma_with_expert.paligemma.model.vision_tower.parameters()).dtype == torch.float32
+    assert next(policy.model.spatial_depth_head.parameters()).dtype == torch.float32
+
+    opt_cfg = cfg.get_optimizer_preset()
+    assert opt_cfg.fused is True
+    optim = opt_cfg.build(policy.get_optim_params())
+    assert len(optim.param_groups) == 2
+
+    batch = _make_gpu_batch(bsize=2, chunk_size=8)
+    optim.zero_grad(set_to_none=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        loss, ldict = policy.forward(batch)
+    assert torch.isfinite(loss)
+    assert math.isfinite(ldict["loss_depth"])
+    loss.backward()
+    optim.step()
+
+    # Weights remain finite and vision_tower stays float32 after fused AdamW step
+    vision_p = next(policy.model.paligemma_with_expert.paligemma.model.vision_tower.parameters())
+    assert vision_p.dtype == torch.float32
+    assert torch.all(torch.isfinite(vision_p))
+    del optim, policy
+    torch.cuda.empty_cache()

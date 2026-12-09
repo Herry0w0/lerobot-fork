@@ -388,12 +388,14 @@ class PaliGemmaWithExpertModel(
         image_size: int = DEFAULT_IMAGE_SIZE,
         freeze_vision_encoder: bool = False,
         train_expert_only: bool = False,
+        vision_bf16_autocast_training: bool = False,
     ):
         if use_adarms is None:
             use_adarms = [False, False]
         super().__init__()
         self.freeze_vision_encoder = freeze_vision_encoder
         self.train_expert_only = train_expert_only
+        self.vision_bf16_autocast_training = vision_bf16_autocast_training
 
         vlm_config_hf = CONFIG_MAPPING["paligemma"]()
         vlm_config_hf._vocab_size = 257152  # noqa: SLF001
@@ -512,7 +514,11 @@ class PaliGemmaWithExpertModel(
 
     def _vision_autocast(self, image: torch.Tensor) -> bool:
         """Whether to run the vision tower in bfloat16 for this call."""
-        return not self.training and self.precision == torch.bfloat16 and image.device.type == "cuda"
+        return (
+            (not self.training or self.vision_bf16_autocast_training)
+            and self.precision == torch.bfloat16
+            and image.device.type == "cuda"
+        )
 
     def embed_language_tokens(self, tokens: torch.Tensor):
         return self.paligemma.model.language_model.get_input_embeddings()(tokens)
@@ -735,6 +741,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             image_size=config.image_resolution[0],
             freeze_vision_encoder=config.freeze_vision_encoder,
             train_expert_only=config.train_expert_only,
+            vision_bf16_autocast_training=getattr(config, "vision_bf16_autocast_training", False),
         )
         self.paligemma_with_expert.fp32_joint_attention = self.fp32_joint_attention
 

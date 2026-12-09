@@ -100,6 +100,9 @@ class PI05Config(PreTrainedConfig):
 
     # Training settings
     gradient_checkpointing: bool = False  # Enable gradient checkpointing for memory optimization
+    vision_bf16_autocast_training: bool = (
+        False  # Run SigLIP vision tower matmuls under CUDA BF16 autocast during training (weights stay FP32)
+    )
     compile_model: bool = False  # Whether to use torch.compile for model optimization
     compile_mode: str = "max-autotune"  # Torch compile mode
     device: str | None = None  # Device to use for the model (None = auto-detect)
