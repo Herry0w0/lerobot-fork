@@ -166,7 +166,12 @@ def main() -> None:
     p.add_argument("--mode", choices=["rtc_trained", "chunk"], default="rtc_trained")
     p.add_argument("--task", default=DEFAULT_TASK)
     p.add_argument("--fps", type=float, default=30.0)
-    p.add_argument("--refill-seconds", type=float, default=0.6)
+    p.add_argument(
+        "--refill-seconds",
+        type=float,
+        default=1.34,
+        help="Trigger next async RPC when queued playback <= refill_seconds (1.34s = 40/50 steps -> 10 steps/chunk @ 30 Hz)",
+    )
     p.add_argument("--max-observation-age-s", type=float, default=3.0)
     p.add_argument("--startup-wait-s", type=float, default=15.0)
     p.add_argument("--encoding", choices=["jpeg", "raw"], default="jpeg")

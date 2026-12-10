@@ -394,7 +394,9 @@ class ParcelSortingRemoteClient:
         semantics: str = DEFAULT_SEMANTICS,
         mode: Literal["rtc_trained", "chunk"] = "rtc_trained",
         task: str = DEFAULT_TASK,
-        refill_seconds: float = 0.6,
+        # 50-step chunk @ 30 Hz: 1.34 s sits strictly between 40/30 (1.333 s) and 41/30 (1.367 s),
+        # so a new async rtc_trained request triggers every 10 steps (3 Hz) while keeping 40 steps buffered.
+        refill_seconds: float = 1.34,
         max_observation_age_s: float = 3.0,
         action_timeout_s: float = 5.0,
         startup_timeout_s: float = 15.0,

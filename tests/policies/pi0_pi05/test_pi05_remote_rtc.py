@@ -673,18 +673,18 @@ def test_live_zenoh_loopback_rtc_trained_server_and_parcel_sorting_client(tmp_pa
         raw_force_6d = np.array([0.1, -0.2, -5.7, -0.1, 0.2, -5.7], dtype=np.float32)
         eye4 = np.eye(4, dtype=np.float64)
 
-        # Short refill_seconds + rapid tick consumption forces >= 3 async rtc_trained RPCs quickly
+        # Default refill_seconds=1.34 (40/50 steps @ 30 Hz -> 10 steps/chunk) triggers >= 3 RPCs quickly
         with ParcelSortingRemoteClient(
             endpoint=endpoint,
             deployment=DEFAULT_DEPLOYMENT,
             semantics=DEFAULT_SEMANTICS,
             mode="rtc_trained",
-            refill_seconds=1.2,
             encoding="jpeg",
             jpeg_quality=90,
             ft_calibration_path=calib_path,
             action_fps=30.0,
         ) as client:
+            assert client.config.refill_seconds == pytest.approx(1.34, abs=1e-6)
             assert client.engine.client.capabilities.training_max_delay == 15
             assert client.engine.client.capabilities.rtc_horizon == 20
 
