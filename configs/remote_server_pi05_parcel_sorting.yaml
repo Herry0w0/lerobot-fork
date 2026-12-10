@@ -1,0 +1,118 @@
+# Remote inference server config for modified Pi0.5 (Galbot G1 parcel sorting):
+# - Trained with block-12 metric depth supervision (stripped automatically at serving time)
+# - 22D state: 16D dual-arm joints/grippers + 6D causal gravity-compensated asinh(f/5N) wrist force
+# - 23D action: 16D robot targets + 7D visual anchor (xyz[3] + size[3] + active[1]), kept 23D on server
+#   for relative-action RTC re-anchoring and 23D hard-prefix locking; client slices action[:16] for motors
+# - Strictly 224x224 uint8 RGB inputs (clients MUST apply aspect-preserving letterbox resize_with_pad)
+# - Localhost-only Zenoh endpoint (external clients connect via SSH tunnel: ssh -N -L 7447:127.0.0.1:7447 <host>)
+
+deployment: galbot_g1_parcel_sorting_pi05
+
+model:
+  # Points to the latest EMA checkpoint by default; override with --model.repo_or_path=.../013200/pretrained_model_ema
+  repo_or_path: /mnt/data3/jiangxirui/train_outputs/pi05_parcel_sorting_depth12_anchor7d_ft6d_sdrop_wdrop_rtc15_3gpu/checkpoints/last/pretrained_model_ema
+  revision: null
+  device: cuda
+  trust_remote_code: false
+  tf32: true
+  # Keep false for fast cold startup; set true via CLI (--model.compile_model=true) for lowest steady-state latency.
+  compile_model: false
+
+execution:
+  supported_modes: [rtc_trained, chunk]
+  action_fps: 30.0
+  rtc:
+    enabled: true
+    mode: trained
+    # Must satisfy rtc_training_max_delay (15) <= execution_horizon <= chunk_size - rtc_training_max_delay (35).
+    execution_horizon: 20
+  action_deadline_s: 5.0
+  idle_timeout_s: 10.0
+  warmup_calls: 2
+
+language:
+  enabled: false
+  deadline_s: 60.0
+
+zenoh:
+  mode: peer
+  listen_endpoints: [tcp/127.0.0.1:7447]
+
+semantics: galbot-g1-parcel-sorting-22s-23a-v1
+robot_type: galbot_one_golf
+
+features:
+  - name: observation.images.base_0_rgb
+    shape: [224, 224, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-head-left-letterbox-224-v1
+  - name: observation.images.left_wrist_0_rgb
+    shape: [224, 224, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-left-arm-letterbox-224-v1
+  - name: observation.images.right_wrist_0_rgb
+    shape: [224, 224, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-right-arm-letterbox-224-v1
+  - name: observation.state
+    shape: [22]
+    dtype: float32
+    names:
+      - left_arm_joint1
+      - left_arm_joint2
+      - left_arm_joint3
+      - left_arm_joint4
+      - left_arm_joint5
+      - left_arm_joint6
+      - left_arm_joint7
+      - left_arm_gripper
+      - right_arm_joint1
+      - right_arm_joint2
+      - right_arm_joint3
+      - right_arm_joint4
+      - right_arm_joint5
+      - right_arm_joint6
+      - right_arm_joint7
+      - right_arm_gripper
+      - left_wrist_fx
+      - left_wrist_fy
+      - left_wrist_fz
+      - right_wrist_fx
+      - right_wrist_fy
+      - right_wrist_fz
+    semantics: galbot-g1-16q-6causal-asinh-ft-v1
+
+action_feature:
+  name: action
+  shape: [23]
+  dtype: float32
+  names:
+    - left_arm_joint1
+    - left_arm_joint2
+    - left_arm_joint3
+    - left_arm_joint4
+    - left_arm_joint5
+    - left_arm_joint6
+    - left_arm_joint7
+    - left_arm_gripper
+    - right_arm_joint1
+    - right_arm_joint2
+    - right_arm_joint3
+    - right_arm_joint4
+    - right_arm_joint5
+    - right_arm_joint6
+    - right_arm_joint7
+    - right_arm_gripper
+    - anchor_x
+    - anchor_y
+    - anchor_z
+    - anchor_dx
+    - anchor_dy
+    - anchor_dz
+    - anchor_active
+  semantics: galbot-g1-16q-7anchor-abs-v1
+
+log_level: INFO

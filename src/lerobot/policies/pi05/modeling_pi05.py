@@ -718,7 +718,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
     fp32_joint_attention = False
     use_typed_attention_masks = False
     use_on_device_suffix_mask = False
-    precompute_denoise_times = False
+    precompute_denoise_times = True
 
     def __init__(self, config: PI05Config, rtc_processor: RTCProcessor | None = None):
         super().__init__()
@@ -1144,15 +1144,29 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
         full_att_2d_masks_4d = self._prepare_attention_masks_4d(full_att_2d_masks)
         self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = "eager"  # noqa: SLF001
 
-        past_key_values = clone_past_key_values(past_key_values)
+        # Zero-copy KV-cache reuse during non-grad inference (standard / rtc_trained):
+        # run against the read-only prefix cache and crop appended suffix K/V right after.
+        # Keep clone_past_key_values when grad is enabled (e.g. guided RTC Jacobian pass).
+        use_zero_copy_crop = (
+            not torch.is_grad_enabled()
+            and past_key_values is not None
+            and hasattr(past_key_values, "layers")
+            and all(hasattr(layer, "crop") and hasattr(layer, "get_seq_length") for layer in past_key_values.layers)
+        )
+        step_kv = past_key_values if use_zero_copy_crop else clone_past_key_values(past_key_values)
         outputs_embeds, _ = self.paligemma_with_expert.forward(
             attention_mask=full_att_2d_masks_4d,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            past_key_values=step_kv,
             inputs_embeds=[None, suffix_embs],
             use_cache=False,
             adarms_cond=[None, adarms_cond],
         )
+        if use_zero_copy_crop:
+            for layer in past_key_values.layers:
+                tokens_to_remove = prefix_len - layer.get_seq_length()
+                if tokens_to_remove < 0:
+                    layer.crop(tokens_to_remove)
 
         suffix_out = outputs_embeds[1]
         suffix_out = suffix_out[:, -self.config.chunk_size :]

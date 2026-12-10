@@ -535,6 +535,10 @@ def make_pi05_pre_post_processors_from_pretrained(
         unnorm_ov.setdefault("norm_map", config.normalization_mapping)
         post_overrides["unnormalizer_processor"] = unnorm_ov
 
+    # Pop optional SplitAnchor override before loading from disk so stock checkpoints
+    # without that serialized step do not fail unused-override validation.
+    anchor_ov = dict(post_overrides.pop("pi05_split_anchor_action_postprocessor_step", {}))
+
     preprocessor, postprocessor = load_pretrained_policy_processors(
         pretrained_path,
         revision=revision,
@@ -560,19 +564,15 @@ def make_pi05_pre_post_processors_from_pretrained(
         anchor_dim_slice is not None or anchor_size_dim_slice is not None or anchor_active_dim is not None
     )
     robot_action_dim = _infer_robot_action_dim(config)
-    anchor_ov = post_overrides.get("pi05_split_anchor_action_postprocessor_step", {})
 
     existing_split_steps = [
         step for step in postprocessor.steps if isinstance(step, SplitAnchorActionPostprocessorStep)
     ]
     if existing_split_steps:
         for step in existing_split_steps:
-            if "enabled" not in anchor_ov:
-                step.enabled = anchor_enabled
-            if "robot_action_dim" not in anchor_ov:
-                step.robot_action_dim = robot_action_dim
-            if "anchor_key" not in anchor_ov:
-                step.anchor_key = "predicted_anchor"
+            step.enabled = anchor_ov.get("enabled", anchor_enabled)
+            step.robot_action_dim = anchor_ov.get("robot_action_dim", robot_action_dim)
+            step.anchor_key = anchor_ov.get("anchor_key", "predicted_anchor")
     else:
         split_step = SplitAnchorActionPostprocessorStep(
             enabled=anchor_ov.get("enabled", anchor_enabled),

@@ -123,15 +123,28 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
     path = resolve_artifact(cfg.model.repo_or_path, cfg.model.revision)
     artifacts = {"checkpoint": path}
     policy_cfg = PreTrainedConfig.from_pretrained(path, trust_remote_code=cfg.model.trust_remote_code)
+    cfg_field_names = {field.name for field in fields(policy_cfg)}
+    overrides: dict[str, Any] = {}
     execution_steps = cfg.execution.n_action_steps
     if execution_steps is not None:
-        if "n_action_steps" not in {field.name for field in fields(policy_cfg)}:
+        if "n_action_steps" not in cfg_field_names:
             raise ValueError("This checkpoint config has no configurable n_action_steps execution slice")
         prediction_steps = getattr(policy_cfg, "chunk_size", None)
         if isinstance(prediction_steps, int) and execution_steps > prediction_steps:
             raise ValueError("execution.n_action_steps exceeds the checkpoint prediction horizon")
+        overrides["n_action_steps"] = execution_steps
+    # Training-only spatial supervision heads (e.g. Pi0.5 metric_depth) are never used at inference.
+    if (
+        "spatial_supervision_mode" in cfg_field_names
+        and getattr(policy_cfg, "spatial_supervision_mode", "none") != "none"
+    ):
+        overrides["spatial_supervision_mode"] = "none"
+    if cfg.model.compile_model is not None:
+        if "compile_model" not in cfg_field_names:
+            raise ValueError("This checkpoint config has no configurable compile_model setting")
+        overrides["compile_model"] = cfg.model.compile_model
+    if overrides:
         # Re-run the policy's own config validation without modifying saved files.
-        overrides: dict[str, Any] = {"n_action_steps": execution_steps}
         policy_cfg = replace(policy_cfg, **overrides)
     policy_cfg.pretrained_path = path
     policy_cfg.device = cfg.model.device
@@ -155,6 +168,12 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
     else:
         policy = policy_class.from_pretrained(path, config=policy_cfg)
     policy.to(cfg.model.device).eval()
+    # Keep full canonical action width through PolicyRunner / RTC re-anchoring (e.g. 23D robot+anchor).
+    postprocessor_overrides = (
+        {"pi05_split_anchor_action_postprocessor_step": {"enabled": False}}
+        if policy_cfg.type == "pi05"
+        else None
+    )
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=policy_cfg,
         pretrained_path=path,
@@ -162,6 +181,7 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
             "device_processor": {"device": cfg.model.device},
             "rename_observations_processor": {"rename_map": {}},
         },
+        postprocessor_overrides=postprocessor_overrides,
     )
     runner = PolicyRunner(
         policy,
