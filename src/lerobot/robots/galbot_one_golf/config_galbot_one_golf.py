@@ -123,14 +123,37 @@ class GalbotOneGolfConfig(RobotConfig):
     # 30 Hz closed-loop command dispatch parameters.
     control_fps: float = 30.0
     time_from_start_s: float = 0.0
+    # Gripper runtime dispatch mode:
+    # - "joint": stream grippers via set_joint_commands(joint_groups=[left_gripper, right_gripper])
+    #   (~33 ms onset latency, ~0.40 s to 50 mm; matches deploy/local/run_g1_loop_traj.py).
+    # - "command": legacy set_gripper_command(..., is_blocking=False) with deadband (~1.2 s dead-time).
+    gripper_control_mode: str = "joint"
     gripper_min_m: float = 0.0
     gripper_max_m: float = 0.10
-    gripper_velocity_mps: float = 0.10
+    gripper_velocity_mps: float = 0.15
+    gripper_joint_effort: float = 10.0
     gripper_effort_n: float = 30.0
     gripper_deadband_m: float = 0.002
 
+    # Optional stall-hold protection for "joint" streaming gripper mode (prevents gripper motor
+    # overcurrent when pinching compliant/rigid parcels while target stays at 0.0 m).
+    gripper_hold_on_stall: bool = True
+    gripper_hold_gap_m: float = 0.005
+    gripper_hold_exit_m: float = 0.003
+    gripper_hold_margin_m: float = 0.001
+    gripper_hold_plateau_m: float = 0.0008
+    gripper_hold_max_entry_m: float = 0.090
+    gripper_hold_window: int = 12
+    gripper_hold_effort: float = 4.0
+    gripper_hold_velocity_mps: float = 0.05
+    # Disabled by default (0.0) because Galbot G1 get_gripper_state().effort often reports a
+    # constant 100.0 even when unloaded; set > 0 only if effort telemetry reflects actual load.
+    gripper_hold_relax_m: float = 0.0
+    gripper_hold_relax_effort: float = 90.0
+    gripper_hold_quiet_ticks: int = 9
+
     # Multi-layer safety guardrails.
-    soft_limit_margin_rad: float = 0.03
+    soft_limit_margin_rad: float = 0.01
     auto_approach_enabled: bool = True
     auto_approach_speed_rad_s: float = 0.25
     auto_approach_done_tol_rad: float = 0.03
@@ -139,11 +162,39 @@ class GalbotOneGolfConfig(RobotConfig):
     hard_tracking_lead_rad: float = 0.35
     max_consecutive_tracking_clamps: int = 15
     max_excursion_rad: float = 3.0
-    anchor_active_threshold: float = 0.5
 
-    # Diagnostics & optional per-tick JSONL telemetry output.
+    # Tiered compensated wrist-force overload protection (in Newtons; 0 disables a tier).
+    soft_force_limit_n: float = 35.0
+    force_soft_step_scale: float = 0.25
+    sustained_force_limit_n: float = 55.0
+    max_consecutive_force_violations: int = 5
+    hard_force_limit_n: float = 80.0
+
+    # Visual-anchor empty-table Hold gate: freeze arms after N consecutive inactive frames.
+    anchor_active_threshold: float = 0.5
+    anchor_inactive_hold_enabled: bool = True
+    anchor_inactive_hold_ticks: int = 15
+
+    # Diagnostics & structured rollout logging (JSONL on by default; MCAP optional).
     log_every_n_steps: int = 15
-    telemetry_log_path: str | None = None
+    # Single output directory for rollout logs (JSONL + optional Foxglove MCAP).
+    # Set to None or "" to disable all file logging.
+    log_dir: str | None = "logs"
+    # Filename prefix (auto-populated from launch script deployment/mode/fps config).
+    log_name_prefix: str = "galbot_one_golf"
+    # Append execution wall-clock timestamp (YYYYMMDD_HHMMSS) to log filenames by default.
+    log_add_timestamp: bool = True
+    # Record per-tick JSONL telemetry by default.
+    record_jsonl: bool = True
+    # Optional Foxglove MCAP recording (3 cameras + TF + 3D Anchor + wrist forces + actions).
+    record_mcap: bool = False
+    # Camera stream(s) embedded in MCAP when record_mcap=True:
+    # - "raw": original GalbotSDK JPEG bytes (full resolution, zero re-encode cost)
+    # - "model_input": 224x224 letterboxed RGB frames fed to Pi0.5 (JPEG-encoded off-thread)
+    # - "both": raw on /camera/<cam>/compressed + 224x224 on /camera/<cam>/model_input/compressed
+    mcap_image_mode: str = "raw"
+    mcap_jpeg_quality: int = 85
+    mcap_queue_maxsize: int = 120
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -159,16 +210,43 @@ class GalbotOneGolfConfig(RobotConfig):
             raise ValueError(f"control_fps must be > 0, got {self.control_fps}")
         if self.time_from_start_s < 0.0:
             raise ValueError(f"time_from_start_s must be >= 0, got {self.time_from_start_s}")
+        if self.gripper_control_mode not in {"joint", "command"}:
+            raise ValueError(
+                f"gripper_control_mode must be 'joint' or 'command', got {self.gripper_control_mode!r}"
+            )
         if not (0.0 <= self.gripper_min_m < self.gripper_max_m):
             raise ValueError(
                 f"Expected 0 <= gripper_min_m < gripper_max_m, got [{self.gripper_min_m}, {self.gripper_max_m}]"
             )
         if self.gripper_velocity_mps <= 0.0:
             raise ValueError(f"gripper_velocity_mps must be > 0, got {self.gripper_velocity_mps}")
+        if self.gripper_joint_effort <= 0.0:
+            raise ValueError(f"gripper_joint_effort must be > 0, got {self.gripper_joint_effort}")
         if self.gripper_effort_n <= 0.0:
             raise ValueError(f"gripper_effort_n must be > 0, got {self.gripper_effort_n}")
         if self.gripper_deadband_m < 0.0:
             raise ValueError(f"gripper_deadband_m must be >= 0, got {self.gripper_deadband_m}")
+        if self.gripper_hold_gap_m < 0.0 or self.gripper_hold_exit_m < 0.0 or self.gripper_hold_margin_m < 0.0:
+            raise ValueError("gripper_hold gap/exit/margin distances must be >= 0")
+        if self.gripper_hold_plateau_m < 0.0 or self.gripper_hold_relax_m < 0.0:
+            raise ValueError("gripper_hold plateau/relax distances must be >= 0")
+        if not (self.gripper_min_m <= self.gripper_hold_max_entry_m <= self.gripper_max_m):
+            raise ValueError(
+                f"gripper_hold_max_entry_m ({self.gripper_hold_max_entry_m}) outside "
+                f"[{self.gripper_min_m}, {self.gripper_max_m}]"
+            )
+        if self.gripper_hold_window < 2:
+            raise ValueError(f"gripper_hold_window must be >= 2, got {self.gripper_hold_window}")
+        if self.gripper_hold_effort < 0.0 or self.gripper_hold_velocity_mps < 0.0:
+            raise ValueError("gripper_hold_effort and gripper_hold_velocity_mps must be >= 0")
+        if self.gripper_hold_relax_effort < 0.0:
+            raise ValueError(
+                f"gripper_hold_relax_effort must be >= 0, got {self.gripper_hold_relax_effort}"
+            )
+        if self.gripper_hold_quiet_ticks < 0:
+            raise ValueError(
+                f"gripper_hold_quiet_ticks must be >= 0, got {self.gripper_hold_quiet_ticks}"
+            )
         if self.soft_limit_margin_rad < 0.0:
             raise ValueError(f"soft_limit_margin_rad must be >= 0, got {self.soft_limit_margin_rad}")
         if self.auto_approach_speed_rad_s <= 0.0:
@@ -190,6 +268,36 @@ class GalbotOneGolfConfig(RobotConfig):
             )
         if self.max_excursion_rad < 0.0:
             raise ValueError(f"max_excursion_rad must be >= 0, got {self.max_excursion_rad}")
+        if self.soft_force_limit_n < 0.0 or self.sustained_force_limit_n < 0.0 or self.hard_force_limit_n < 0.0:
+            raise ValueError("Wrist force limits must be >= 0")
+        if not (0.0 <= self.force_soft_step_scale <= 1.0):
+            raise ValueError(f"force_soft_step_scale must be in [0, 1], got {self.force_soft_step_scale}")
+        if self.max_consecutive_force_violations <= 0:
+            raise ValueError(
+                f"max_consecutive_force_violations must be > 0, got {self.max_consecutive_force_violations}"
+            )
+        if (
+            self.soft_force_limit_n > 0.0
+            and self.hard_force_limit_n > 0.0
+            and self.hard_force_limit_n < self.soft_force_limit_n
+        ):
+            raise ValueError(
+                f"hard_force_limit_n ({self.hard_force_limit_n}) must be >= "
+                f"soft_force_limit_n ({self.soft_force_limit_n})"
+            )
+        if (
+            self.sustained_force_limit_n > 0.0
+            and self.hard_force_limit_n > 0.0
+            and self.hard_force_limit_n < self.sustained_force_limit_n
+        ):
+            raise ValueError(
+                f"hard_force_limit_n ({self.hard_force_limit_n}) must be >= "
+                f"sustained_force_limit_n ({self.sustained_force_limit_n})"
+            )
+        if self.anchor_inactive_hold_ticks <= 0:
+            raise ValueError(
+                f"anchor_inactive_hold_ticks must be > 0, got {self.anchor_inactive_hold_ticks}"
+            )
         if self.start_pose_arm_speed_rad_s <= 0.0 or self.start_pose_leg_speed_rad_s <= 0.0:
             raise ValueError("start_pose speeds must be > 0")
         if len(self.start_pose_left_arm) != 7 or len(self.start_pose_right_arm) != 7:
@@ -205,3 +313,15 @@ class GalbotOneGolfConfig(RobotConfig):
             raise ValueError(
                 f"max_consecutive_sensor_failures must be > 0, got {self.max_consecutive_sensor_failures}"
             )
+        if self.log_dir is not None and isinstance(self.log_dir, str) and not self.log_dir.strip():
+            self.log_dir = None
+        if not self.log_name_prefix or not self.log_name_prefix.strip():
+            raise ValueError("log_name_prefix must be a non-empty string")
+        if self.mcap_image_mode not in {"raw", "model_input", "both"}:
+            raise ValueError(
+                f"mcap_image_mode must be 'raw', 'model_input', or 'both', got {self.mcap_image_mode!r}"
+            )
+        if not (1 <= self.mcap_jpeg_quality <= 100):
+            raise ValueError(f"mcap_jpeg_quality must be in [1, 100], got {self.mcap_jpeg_quality}")
+        if self.mcap_queue_maxsize <= 0:
+            raise ValueError(f"mcap_queue_maxsize must be > 0, got {self.mcap_queue_maxsize}")

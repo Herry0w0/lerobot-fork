@@ -19,10 +19,14 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import logging
+import math
+import re
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -50,8 +54,10 @@ from .config_galbot_one_golf import (
     RIGHT_ARM_JOINT_NAMES,
     GalbotOneGolfConfig,
 )
+from .mcap_recorder import GalbotMcapRecorder, McapTickPayload
 from .safety import (
     GalbotSafetyGuard,
+    GripperCommandPlan,
     SafetyFilterResult,
     SafetyViolationError,
     assemble_16d,
@@ -85,6 +91,71 @@ def _is_control_success(status: Any, control_status_cls: Any) -> bool:
     if success_enum is not None and status == success_enum:
         return True
     return str(status).startswith("ControlStatus.SUCCESS")
+
+
+def _sanitize_filename_token(token: str) -> str:
+    """Normalize a log filename token into filesystem-safe ASCII characters."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", token.strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._-")
+    return cleaned or "rollout"
+
+
+def build_rollout_log_paths(
+    config: GalbotOneGolfConfig,
+    *,
+    now: datetime | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Generate collision-free ``(jsonl_path, mcap_path)`` under ``config.log_dir``.
+
+    Naming rule:
+    - Default (``log_add_timestamp=True``):
+      ``<log_name_prefix>_<dryrun|live>_<YYYYMMDD_HHMMSS>[_<NN>].{jsonl,mcap}``
+      Both JSONL and MCAP share the exact same stem so offline analysis and Foxglove playback pair 1-to-1.
+    - When ``log_add_timestamp=False``:
+      JSONL omits the timestamp (``<log_name_prefix>_<dryrun|live>.jsonl``), while MCAP always appends
+      ``_<YYYYMMDD_HHMMSS>[_<NN>]`` so every MCAP run is timestamped and never overwrites a prior recording.
+    """
+    if not config.log_dir or (not config.record_jsonl and not config.record_mcap):
+        return None, None
+
+    out_dir = Path(config.log_dir).expanduser()
+    prefix = _sanitize_filename_token(config.log_name_prefix)
+    mode_tag = "dryrun" if config.dry_run else "live"
+    dt = datetime.now().astimezone() if now is None else now
+    ts_str = dt.strftime("%Y%m%d_%H%M%S")
+
+    if config.log_add_timestamp:
+        base_stem = f"{prefix}_{mode_tag}_{ts_str}"
+
+        def _pair(stem: str) -> tuple[Path | None, Path | None]:
+            return (
+                (out_dir / f"{stem}.jsonl") if config.record_jsonl else None,
+                (out_dir / f"{stem}.mcap") if config.record_mcap else None,
+            )
+
+        jsonl_path, mcap_path = _pair(base_stem)
+        suffix = 1
+        while (jsonl_path is not None and jsonl_path.exists()) or (
+            mcap_path is not None and mcap_path.exists()
+        ):
+            jsonl_path, mcap_path = _pair(f"{base_stem}_{suffix:02d}")
+            suffix += 1
+        return jsonl_path, mcap_path
+
+    jsonl_path = (out_dir / f"{prefix}_{mode_tag}.jsonl") if config.record_jsonl else None
+    mcap_path: Path | None = None
+    if config.record_mcap:
+        mcap_stem = f"{prefix}_{mode_tag}_{ts_str}"
+        mcap_path = out_dir / f"{mcap_stem}.mcap"
+        suffix = 1
+        while mcap_path.exists():
+            mcap_path = out_dir / f"{mcap_stem}_{suffix:02d}.mcap"
+            suffix += 1
+    return jsonl_path, mcap_path
+
+
+def _finite_list(arr: np.ndarray) -> list[float | None]:
+    return [float(x) if math.isfinite(float(x)) else None for x in arr.reshape(-1)]
 
 
 def _resolve_existing_path(path_str: str) -> Path:
@@ -139,17 +210,29 @@ def parse_force_xyz(force_dict: dict[str, Any] | None) -> np.ndarray | None:
     return vals
 
 
-def parse_transform_rotmat(tf_result: Any) -> np.ndarray | None:
-    """Extract a ``(3, 3)`` rotation matrix from ``robot.get_transform(target, source)`` output."""
+def parse_transform_pose(tf_result: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Extract ``(pos_xyz, unit_quat_xyzw, rotmat_3x3)`` from ``robot.get_transform()`` output."""
     if not isinstance(tf_result, (tuple, list)) or not tf_result:
         return None
     pose_vec = tf_result[0]
     if not pose_vec or len(pose_vec) < 7:
         return None
     try:
-        return quat_xyzw_to_rotmat(pose_vec[3:7])
+        pos = np.asarray(pose_vec[0:3], dtype=np.float64).reshape(3)
+        if not np.all(np.isfinite(pos)):
+            return None
+        quat_raw = np.asarray(pose_vec[3:7], dtype=np.float64).reshape(4)
+        rotmat = quat_xyzw_to_rotmat(quat_raw)
+        quat_unit = quat_raw / float(np.linalg.norm(quat_raw))
+        return pos, quat_unit, rotmat
     except ValueError:
         return None
+
+
+def parse_transform_rotmat(tf_result: Any) -> np.ndarray | None:
+    """Extract a ``(3, 3)`` rotation matrix from ``robot.get_transform(target, source)`` output."""
+    parsed = parse_transform_pose(tf_result)
+    return None if parsed is None else parsed[2]
 
 
 class GalbotOneGolf(Robot):
@@ -193,9 +276,17 @@ class GalbotOneGolf(Robot):
         self._reset_force_after_initial_probe: bool = False
 
         self._last_state_16d: np.ndarray | None = None
+        self._last_gripper_efforts: tuple[float, float] = (0.0, 0.0)
         self._last_raw_force_6d: np.ndarray | None = None
         self._last_asinh_force_6d: np.ndarray | None = None
         self._last_tf_ok: tuple[bool, bool] = (False, False)
+        self._last_eef_poses: tuple[
+            tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+            tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+        ] = (None, None)
+        self._last_raw_camera_bytes: dict[str, bytes] = {}
+        self._last_model_images: dict[str, np.ndarray] = {}
+        self._last_mcap_ts_ns: int = 0
 
         self._consecutive_tf_failures: int = 0
         self._consecutive_force_failures: int = 0
@@ -204,6 +295,9 @@ class GalbotOneGolf(Robot):
         self._prev_safety_phase: str | None = None
 
         self._telemetry_file: TextIO | None = None
+        self._telemetry_log_path: Path | None = None
+        self._mcap_recorder: GalbotMcapRecorder | None = None
+        self._mcap_log_path: Path | None = None
 
     @property
     def observation_features(self) -> dict[str, type | tuple[int, int, int]]:
@@ -227,6 +321,14 @@ class GalbotOneGolf(Robot):
     def is_calibrated(self) -> bool:
         return self._force_processor is not None
 
+    @property
+    def telemetry_log_path(self) -> Path | None:
+        return self._telemetry_log_path
+
+    @property
+    def mcap_log_path(self) -> Path | None:
+        return self._mcap_log_path
+
     def calibrate(self) -> None:
         """Offline FT calibration is loaded from ``ft_calibration_path`` during connect()."""
 
@@ -238,6 +340,10 @@ class GalbotOneGolf(Robot):
         if self._force_processor is not None:
             self._force_processor.reset()
         self._safety_guard.reset()
+        self._last_gripper_efforts = (0.0, 0.0)
+        self._last_eef_poses = (None, None)
+        self._last_raw_camera_bytes = {}
+        self._last_model_images = {}
         self._consecutive_tf_failures = 0
         self._consecutive_force_failures = 0
         self._obs_step_count = 0
@@ -249,7 +355,7 @@ class GalbotOneGolf(Robot):
         if self._is_connected:
             raise DeviceAlreadyConnectedError(f"{self} is already connected")
 
-        # 1. Fail-fast on missing or invalid FT calibration before touching hardware.
+        # 1. Fail-fast on missing FT calibration or optional MCAP dependency before touching hardware.
         calib_path = _resolve_existing_path(self.config.ft_calibration_path)
         self._force_processor = CausalWristForceProcessor.from_json(
             calib_path,
@@ -257,16 +363,24 @@ class GalbotOneGolf(Robot):
             causal_tare_frames=self.config.force_causal_tare_frames,
         )
         logger.info("Loaded wrist FT calibration from %s", calib_path)
+        if self.config.log_dir and self.config.record_mcap:
+            if importlib.util.find_spec("foxglove") is None:
+                raise ImportError(
+                    "MCAP recording (--robot.record_mcap=true) requires 'foxglove-sdk'. "
+                    "Install it with: pip install 'foxglove-sdk>=0.25.1,<0.33.0'"
+                )
 
-        # 2. Initialize GalbotSDK with only the 3 required cameras.
+        # 2. Initialize GalbotSDK with only the 3 required cameras (before loading foxglove .so).
         self._sdk = self._sdk_loader()
         robot = self._sdk.GalbotRobot()
         sensor_set = {getattr(self._sdk.SensorType, attr) for attr in _CAMERA_SENSOR_ATTRS.values()}
 
         self._robot = robot
         try:
+            logger.info("[GalbotOneGolf] Initializing GalbotRobot SDK (%d cameras)...", len(sensor_set))
             if not robot.init(sensor_set):
                 raise RuntimeError("GalbotRobot.init() returned False")
+            logger.info("[GalbotOneGolf] GalbotRobot.init() succeeded; waiting %.1fs...", self.config.sdk_init_wait_s)
             if self.config.sdk_init_wait_s > 0:
                 time.sleep(self.config.sdk_init_wait_s)
 
@@ -292,11 +406,33 @@ class GalbotOneGolf(Robot):
                 if self.config.confirm_before_motion:
                     self._confirm_live_motion()
 
-            if self.config.telemetry_log_path:
-                telem_path = Path(self.config.telemetry_log_path).expanduser()
-                telem_path.parent.mkdir(parents=True, exist_ok=True)
-                self._telemetry_file = telem_path.open("a", encoding="utf-8")
-                logger.info("[GalbotOneGolf] Writing JSONL telemetry to %s", telem_path)
+            jsonl_path, mcap_path = build_rollout_log_paths(self.config)
+            self._telemetry_log_path = jsonl_path
+            self._mcap_log_path = mcap_path
+
+            if jsonl_path is not None:
+                jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+                self._telemetry_file = jsonl_path.open("a", encoding="utf-8")
+                logger.info("[GalbotOneGolf] Writing JSONL telemetry to %s", jsonl_path)
+
+            if mcap_path is not None:
+                self._mcap_recorder = GalbotMcapRecorder(
+                    mcap_path,
+                    base_frame=self.config.base_frame,
+                    left_eef_frame=self.config.left_eef_frame,
+                    right_eef_frame=self.config.right_eef_frame,
+                    image_mode=self.config.mcap_image_mode,  # type: ignore[arg-type]
+                    jpeg_quality=self.config.mcap_jpeg_quality,
+                    queue_maxsize=self.config.mcap_queue_maxsize,
+                    soft_force_limit_n=self.config.soft_force_limit_n,
+                    sustained_force_limit_n=self.config.sustained_force_limit_n,
+                )
+                logger.info(
+                    "[GalbotOneGolf] Recording Foxglove MCAP to %s (image_mode=%s, queue=%d)",
+                    self._mcap_recorder.path,
+                    self.config.mcap_image_mode,
+                    self.config.mcap_queue_maxsize,
+                )
 
             # Reset episode-local force tare and safety guard right before entering rollout.
             # Mark one connect-time probe skip so _connect_rollout_hardware()'s single initial
@@ -304,7 +440,22 @@ class GalbotOneGolf(Robot):
             self.reset_episode()
             self._reset_force_after_initial_probe = True
             self._is_connected = True
-            logger.info("[GalbotOneGolf] Connected and ready (dry_run=%s)", self.config.dry_run)
+            logger.info(
+                "[GalbotOneGolf] Connected and ready (dry_run=%s | gripper=%s vel=%.2fm/s "
+                "joint_eff=%.1f stall_hold=%s | soft_margin=%.3frad | force_guard=%.0f/%.0f/%.0fN | "
+                "anchor_hold=%s[%dt])",
+                self.config.dry_run,
+                self.config.gripper_control_mode,
+                self.config.gripper_velocity_mps,
+                self.config.gripper_joint_effort,
+                self.config.gripper_hold_on_stall,
+                self.config.soft_limit_margin_rad,
+                self.config.soft_force_limit_n,
+                self.config.sustained_force_limit_n,
+                self.config.hard_force_limit_n,
+                self.config.anchor_inactive_hold_enabled,
+                self.config.anchor_inactive_hold_ticks,
+            )
         except BaseException:
             self.disconnect()
             raise
@@ -480,7 +631,42 @@ class GalbotOneGolf(Robot):
         state_16d[15] = float(right_gs.width)
         if not np.all(np.isfinite(state_16d)):
             raise RuntimeError(f"Non-finite values in 16D joint/gripper state: {state_16d}")
+
+        left_eff = float(getattr(left_gs, "effort", 0.0))
+        right_eff = float(getattr(right_gs, "effort", 0.0))
+        self._last_gripper_efforts = (
+            left_eff if np.isfinite(left_eff) else 0.0,
+            right_eff if np.isfinite(right_eff) else 0.0,
+        )
         return state_16d
+
+    def _compensated_force_norm_lr(self) -> tuple[float, float]:
+        """Recover compensated net wrist-force magnitudes (Newtons) from the latest asinh vector."""
+        if self._last_asinh_force_6d is None:
+            return (0.0, 0.0)
+        asinh_vec = np.asarray(self._last_asinh_force_6d, dtype=np.float64).reshape(6)
+        if not np.all(np.isfinite(asinh_vec)):
+            return (float("nan"), float("nan"))
+        f_net = float(self.config.force_asinh_scale_n) * np.sinh(asinh_vec)
+        return (float(np.linalg.norm(f_net[0:3])), float(np.linalg.norm(f_net[3:6])))
+
+    def _compensated_forces_sensor_and_base_6d(self) -> tuple[np.ndarray, np.ndarray]:
+        """Return gravity-compensated wrist forces (N) in sensor frame and ``base_link`` frame."""
+        comp_sensor = np.zeros(6, dtype=np.float64)
+        comp_base = np.zeros(6, dtype=np.float64)
+        if self._last_asinh_force_6d is None:
+            return comp_sensor, comp_base
+        asinh_vec = np.asarray(self._last_asinh_force_6d, dtype=np.float64).reshape(6)
+        if not np.all(np.isfinite(asinh_vec)):
+            return comp_sensor, comp_base
+        comp_sensor = float(self.config.force_asinh_scale_n) * np.sinh(asinh_vec)
+        left_pose, right_pose = self._last_eef_poses
+        if self._force_processor is not None:
+            if left_pose is not None:
+                comp_base[0:3] = left_pose[2] @ (self._force_processor.left.R_se.T @ comp_sensor[0:3])
+            if right_pose is not None:
+                comp_base[3:6] = right_pose[2] @ (self._force_processor.right.R_se.T @ comp_sensor[3:6])
+        return comp_sensor, comp_base
 
     def _read_raw_force_6d(self) -> np.ndarray | None:
         left_fd = self._robot.get_force_sensor_data(self._sdk.GalbotOneFoxtrotSensor.LEFT_WRIST_FORCE)
@@ -491,14 +677,23 @@ class GalbotOneGolf(Robot):
             return None
         return np.concatenate([f_left, f_right], axis=0)
 
-    def _read_eef_rotmats(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+    def _read_eef_poses(
+        self,
+    ) -> tuple[
+        tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+        tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    ]:
         left_tf = self._robot.get_transform(
             self.config.base_frame, self.config.left_eef_frame, 0, self.config.tf_timeout_ms
         )
         right_tf = self._robot.get_transform(
             self.config.base_frame, self.config.right_eef_frame, 0, self.config.tf_timeout_ms
         )
-        return parse_transform_rotmat(left_tf), parse_transform_rotmat(right_tf)
+        return parse_transform_pose(left_tf), parse_transform_pose(right_tf)
+
+    def _read_eef_rotmats(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        left_pose, right_pose = self._read_eef_poses()
+        return (None if left_pose is None else left_pose[2]), (None if right_pose is None else right_pose[2])
 
     def get_observation(self) -> RobotObservation:
         if not self._is_connected or self._robot is None or self._force_processor is None:
@@ -506,15 +701,26 @@ class GalbotOneGolf(Robot):
 
         # 1. Read and letterbox-resize the 3 RGB cameras (HEAD_LEFT, LEFT_ARM, RIGHT_ARM).
         obs: RobotObservation = {}
+        raw_cam_bytes: dict[str, bytes] = {}
+        model_imgs: dict[str, np.ndarray] = {}
+        record_mcap = self._mcap_recorder is not None
+        want_raw = record_mcap and self.config.mcap_image_mode in {"raw", "both"}
+        want_model = record_mcap and self.config.mcap_image_mode in {"model_input", "both"}
         for cam_name in CAMERA_NAMES:
             sensor = getattr(self._sdk.SensorType, _CAMERA_SENSOR_ATTRS[cam_name])
-            rgb = decode_galbot_rgb(self._robot.get_rgb_data(sensor))
-            obs[cam_name] = letterbox_resize_pad_uint8(rgb, self.config.image_height, self.config.image_width)
+            frame_dict = self._robot.get_rgb_data(sensor)
+            rgb = decode_galbot_rgb(frame_dict)
+            letterboxed = letterbox_resize_pad_uint8(rgb, self.config.image_height, self.config.image_width)
+            obs[cam_name] = letterboxed
+            if want_raw and isinstance(frame_dict, dict) and frame_dict.get("data"):
+                raw_cam_bytes[cam_name] = bytes(frame_dict["data"])
+            if want_model:
+                model_imgs[cam_name] = letterboxed.copy()
 
         # 2. Read 16D dual-arm joints + native-meter gripper widths.
         state_16d = self._read_state_16d()
 
-        # 3. Read 6D raw wrist forces and dual-arm EEF TF rotations with drop protection.
+        # 3. Read 6D raw wrist forces and dual-arm 6-DoF EEF TF poses with drop protection.
         raw_force_6d = self._read_raw_force_6d()
         if raw_force_6d is None:
             self._consecutive_force_failures += 1
@@ -529,7 +735,9 @@ class GalbotOneGolf(Robot):
             raw_force_for_filter = raw_force_6d
             force_valid = True
 
-        r_left, r_right = self._read_eef_rotmats()
+        left_pose, right_pose = self._read_eef_poses()
+        r_left = None if left_pose is None else left_pose[2]
+        r_right = None if right_pose is None else right_pose[2]
         left_tf_ok = r_left is not None
         right_tf_ok = r_right is not None
         tf_valid = left_tf_ok and right_tf_ok
@@ -562,6 +770,9 @@ class GalbotOneGolf(Robot):
         self._last_raw_force_6d = raw_force_6d
         self._last_asinh_force_6d = asinh_force_6d
         self._last_tf_ok = (left_tf_ok, right_tf_ok)
+        self._last_eef_poses = (left_pose, right_pose)
+        self._last_raw_camera_bytes = raw_cam_bytes
+        self._last_model_images = model_imgs
 
         state_22d = np.concatenate([state_16d, asinh_force_6d], axis=0).astype(np.float32)
         for name, value in zip(STATE_NAMES_22, state_22d, strict=True):
@@ -582,6 +793,34 @@ class GalbotOneGolf(Robot):
         if not _is_control_success(st, self._sdk.ControlStatus):
             self._safe_stop_trajectory()
             raise RuntimeError(f"GalbotRobot.set_joint_commands() failed with status {st}")
+
+    def _send_gripper_joint_commands(
+        self,
+        left_plan: GripperCommandPlan | None,
+        right_plan: GripperCommandPlan | None,
+    ) -> None:
+        cmds = []
+        groups = []
+        for side, plan in (("left", left_plan), ("right", right_plan)):
+            if plan is None or not plan.should_send:
+                continue
+            cmd = self._sdk.JointCommand()
+            cmd.position = float(plan.width_m)
+            cmd.velocity = float(plan.velocity_mps)
+            cmd.effort = float(plan.effort)
+            cmds.append(cmd)
+            group_attr = f"{side}_gripper"
+            groups.append(getattr(self._sdk.G1JointGroup, group_attr, group_attr))
+        if not cmds:
+            return
+        st = self._robot.set_joint_commands(
+            cmds,
+            joint_groups=groups,
+            time_from_start_s=self.config.time_from_start_s,
+        )
+        if not _is_control_success(st, self._sdk.ControlStatus):
+            self._safe_stop_trajectory()
+            raise RuntimeError(f"GalbotRobot.set_joint_commands(grippers={groups}) failed with status {st}")
 
     def _send_gripper_width(self, side: str, width_m: float) -> None:
         group_attr = f"{side}_gripper"
@@ -624,25 +863,67 @@ class GalbotOneGolf(Robot):
             target_16d = raw_vec[:16]
 
         measured_16d = self._last_state_16d if self._last_state_16d is not None else self._read_state_16d()
+        force_norm_lr = self._compensated_force_norm_lr()
+        anchor_active = None if decoded is None else decoded.anchor_active
 
         try:
-            result = self._safety_guard.evaluate(target_16d, measured_16d, dry_run=self.config.dry_run)
-        except SafetyViolationError:
+            result = self._safety_guard.evaluate(
+                target_16d,
+                measured_16d,
+                dry_run=self.config.dry_run,
+                wrist_force_norm_lr=force_norm_lr,
+                anchor_active=anchor_active,
+                gripper_efforts_lr=self._last_gripper_efforts,
+            )
+        except SafetyViolationError as exc:
             self._safe_stop_trajectory()
+            ts_ns = self._next_wall_ts_ns()
+            crash_step = self._action_step_count + 1
+            self._write_jsonl_violation(
+                step=crash_step,
+                ts_ns=ts_ns,
+                target_16d=target_16d,
+                measured_16d=measured_16d,
+                decoded=decoded,
+                safety_violation=str(exc),
+            )
+            self._enqueue_mcap_tick(
+                step=crash_step,
+                ts_ns=ts_ns,
+                target_16d=target_16d,
+                measured_16d=measured_16d,
+                applied_16d=None,
+                result=None,
+                decoded=decoded,
+                safety_violation=str(exc),
+            )
             raise
 
         if not self.config.dry_run:
             self._send_arm_positions(result.arm_cmd_14)
-            if result.send_left_gripper:
-                self._send_gripper_width("left", result.left_gripper_m)
-            if result.send_right_gripper:
-                self._send_gripper_width("right", result.right_gripper_m)
+            if self.config.gripper_control_mode == "joint":
+                self._send_gripper_joint_commands(result.left_gripper_plan, result.right_gripper_plan)
+            else:
+                if result.send_left_gripper:
+                    self._send_gripper_width("left", result.left_gripper_m)
+                if result.send_right_gripper:
+                    self._send_gripper_width("right", result.right_gripper_m)
             self._safety_guard.commit(result, measured_16d)
 
         self._action_step_count += 1
-        self._emit_diagnostics(target_16d, measured_16d, result, decoded)
-
+        ts_ns = self._next_wall_ts_ns()
         applied_16d = assemble_16d(result.arm_cmd_14, result.left_gripper_m, result.right_gripper_m)
+        self._emit_diagnostics(target_16d, measured_16d, result, decoded, ts_ns=ts_ns)
+        self._enqueue_mcap_tick(
+            step=self._action_step_count,
+            ts_ns=ts_ns,
+            target_16d=target_16d,
+            measured_16d=measured_16d,
+            applied_16d=applied_16d,
+            result=result,
+            decoded=decoded,
+        )
+
         applied: RobotAction = {
             name: float(applied_16d[idx]) for idx, name in enumerate(ACTION_NAMES_23[:16])
         }
@@ -651,16 +932,81 @@ class GalbotOneGolf(Robot):
                 applied[name] = float(raw_vec[idx])
         return applied
 
+    def _next_wall_ts_ns(self) -> int:
+        now_ns = time.time_ns()
+        ts_ns = now_ns if now_ns > self._last_mcap_ts_ns else self._last_mcap_ts_ns + 1
+        self._last_mcap_ts_ns = ts_ns
+        return ts_ns
+
+    def _write_jsonl_violation(
+        self,
+        *,
+        step: int,
+        ts_ns: int,
+        target_16d: np.ndarray,
+        measured_16d: np.ndarray,
+        decoded: DecodedParcelAction | None,
+        safety_violation: str,
+    ) -> None:
+        if self._telemetry_file is None:
+            return
+        force_l, force_r = self._compensated_force_norm_lr()
+        record: dict[str, Any] = {
+            "ts_wall_ns": ts_ns,
+            "ts_iso": datetime.fromtimestamp(ts_ns / 1e9).astimezone().isoformat(timespec="milliseconds"),
+            "ts_monotonic": time.monotonic(),
+            "step": int(step),
+            "dry_run": self.config.dry_run,
+            "phase": "safety_violation",
+            "safety_violation": safety_violation,
+            "measured_16d": _finite_list(np.asarray(measured_16d, dtype=np.float64)),
+            "target_16d": _finite_list(np.asarray(target_16d, dtype=np.float64)),
+            "applied_16d": None,
+            "gripper_mode": self.config.gripper_control_mode,
+            "send_gripper": [False, False],
+            "gripper_hold": [False, False],
+            "gripper_effort_meas": [float(self._last_gripper_efforts[0]), float(self._last_gripper_efforts[1])],
+            "wrist_force_norm_lr_n": [
+                force_l if math.isfinite(force_l) else None,
+                force_r if math.isfinite(force_r) else None,
+            ],
+            "tf_ok": list(self._last_tf_ok),
+            "raw_force_6d": None
+            if self._last_raw_force_6d is None
+            else _finite_list(self._last_raw_force_6d),
+            "asinh_force_6d": None
+            if self._last_asinh_force_6d is None
+            else _finite_list(self._last_asinh_force_6d),
+        }
+        if decoded is not None:
+            record["anchor"] = {
+                "xyz": _finite_list(decoded.anchor_xyz),
+                "size": _finite_list(decoded.anchor_size),
+                "active_score": decoded.anchor_active_score
+                if math.isfinite(decoded.anchor_active_score)
+                else None,
+                "active": decoded.anchor_active,
+            }
+        self._telemetry_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._telemetry_file.flush()
+
     def _emit_diagnostics(
         self,
         target_16d: np.ndarray,
         measured_16d: np.ndarray,
         result: SafetyFilterResult,
         decoded: DecodedParcelAction | None,
+        *,
+        ts_ns: int,
     ) -> None:
         phase_changed = self._prev_safety_phase is not None and self._prev_safety_phase != result.phase
         self._prev_safety_phase = result.phase
-        clamped_any = result.hit_soft_limit or result.hit_tracking_lead_clamp
+        clamped_any = (
+            result.hit_soft_limit
+            or result.hit_tracking_lead_clamp
+            or result.hit_soft_force_limit
+            or result.hit_anchor_hold
+        )
         should_log = (
             self._action_step_count == 1
             or phase_changed
@@ -670,6 +1016,16 @@ class GalbotOneGolf(Robot):
                 and self._action_step_count % self.config.log_every_n_steps == 0
             )
         )
+
+        left_hold = bool(result.left_gripper_plan and result.left_gripper_plan.stall_hold_active)
+        right_hold = bool(result.right_gripper_plan and result.right_gripper_plan.stall_hold_active)
+
+        def _grip_tag(send: bool, plan: GripperCommandPlan | None) -> str:
+            if plan is not None and plan.stall_hold_active:
+                return "HOLD_Q" if plan.quiet_skipped else "HOLD"
+            if send:
+                return "TX"
+            return "SKIP" if self.config.gripper_control_mode == "joint" else "DB"
 
         if should_log:
             tare_l = self._force_processor.left._cnt_s if self._force_processor is not None else 0
@@ -699,27 +1055,36 @@ class GalbotOneGolf(Robot):
                 flags.append("VEL_LIM")
             if result.hit_tracking_lead_clamp:
                 flags.append(f"LEAD_CLAMP({result.consecutive_lead_clamps})")
+            if result.hit_soft_force_limit:
+                flags.append(f"SOFT_FORCE(L={result.left_force_norm_n:.1f}N,R={result.right_force_norm_n:.1f}N)")
+            if result.hit_anchor_hold:
+                flags.append(f"ANCHOR_HOLD({result.consecutive_anchor_inactive})")
+            if left_hold or right_hold:
+                flags.append(f"GRIP_HOLD(L={int(left_hold)},R={int(right_hold)})")
             flag_str = f" flags=[{','.join(flags)}]" if flags else ""
             logger.info(
                 "[GalbotOneGolf step=%d phase=%s] gap=%.3frad delta=%.3frad lead=%.3frad | "
-                "grip L=%.3f->%.3fm(%s) R=%.3f->%.3fm(%s) | tf=L:%s/R:%s tare=%d,%d/%d | "
-                "ft_raw=%s ft_asinh=%s%s%s",
+                "grip[%s] L=%.3f->%.3fm(%s) R=%.3f->%.3fm(%s) | tf=L:%s/R:%s tare=%d,%d/%d | "
+                "|F|=L%.1f/R%.1fN ft_raw=%s ft_asinh=%s%s%s",
                 self._action_step_count,
                 result.phase,
                 result.max_target_gap_rad,
                 result.max_cmd_delta_rad,
                 result.max_tracking_lead_rad,
+                self.config.gripper_control_mode,
                 float(measured_16d[7]),
                 result.left_gripper_m,
-                "TX" if result.send_left_gripper else "DB",
+                _grip_tag(result.send_left_gripper, result.left_gripper_plan),
                 float(measured_16d[15]),
                 result.right_gripper_m,
-                "TX" if result.send_right_gripper else "DB",
+                _grip_tag(result.send_right_gripper, result.right_gripper_plan),
                 "OK" if self._last_tf_ok[0] else "BAD",
                 "OK" if self._last_tf_ok[1] else "BAD",
                 tare_l,
                 tare_r,
                 tare_n,
+                result.left_force_norm_n,
+                result.right_force_norm_n,
                 f_raw_str,
                 f_asinh_str,
                 anchor_str,
@@ -728,6 +1093,8 @@ class GalbotOneGolf(Robot):
 
         if self._telemetry_file is not None:
             record: dict[str, Any] = {
+                "ts_wall_ns": ts_ns,
+                "ts_iso": datetime.fromtimestamp(ts_ns / 1e9).astimezone().isoformat(timespec="milliseconds"),
                 "ts_monotonic": time.monotonic(),
                 "step": self._action_step_count,
                 "dry_run": self.config.dry_run,
@@ -737,13 +1104,19 @@ class GalbotOneGolf(Robot):
                 "applied_16d": assemble_16d(
                     result.arm_cmd_14, result.left_gripper_m, result.right_gripper_m
                 ).tolist(),
+                "gripper_mode": self.config.gripper_control_mode,
                 "send_gripper": [result.send_left_gripper, result.send_right_gripper],
+                "gripper_hold": [left_hold, right_hold],
+                "gripper_effort_meas": [float(self._last_gripper_efforts[0]), float(self._last_gripper_efforts[1])],
                 "max_target_gap_rad": result.max_target_gap_rad,
                 "max_cmd_delta_rad": result.max_cmd_delta_rad,
                 "max_tracking_lead_rad": result.max_tracking_lead_rad,
                 "hit_soft_limit": result.hit_soft_limit,
                 "hit_velocity_limit": result.hit_velocity_limit,
                 "hit_tracking_lead_clamp": result.hit_tracking_lead_clamp,
+                "wrist_force_norm_lr_n": [result.left_force_norm_n, result.right_force_norm_n],
+                "hit_soft_force_limit": result.hit_soft_force_limit,
+                "hit_anchor_hold": result.hit_anchor_hold,
                 "tf_ok": list(self._last_tf_ok),
                 "raw_force_6d": None
                 if self._last_raw_force_6d is None
@@ -761,6 +1134,61 @@ class GalbotOneGolf(Robot):
                 }
             self._telemetry_file.write(json.dumps(record, ensure_ascii=False) + "\n")
             self._telemetry_file.flush()
+
+    def _enqueue_mcap_tick(
+        self,
+        *,
+        step: int,
+        ts_ns: int,
+        target_16d: np.ndarray,
+        measured_16d: np.ndarray,
+        applied_16d: np.ndarray | None,
+        result: SafetyFilterResult | None,
+        decoded: DecodedParcelAction | None,
+        safety_violation: str = "",
+    ) -> None:
+        if self._mcap_recorder is None:
+            return
+
+        comp_sensor_6d, comp_base_6d = self._compensated_forces_sensor_and_base_6d()
+        asinh_6d = (
+            np.zeros(6, dtype=np.float64)
+            if self._last_asinh_force_6d is None
+            else np.asarray(self._last_asinh_force_6d, dtype=np.float64).reshape(6).copy()
+        )
+        raw_f6 = (
+            None
+            if self._last_raw_force_6d is None
+            else np.asarray(self._last_raw_force_6d, dtype=np.float64).reshape(6).copy()
+        )
+        tare_l = self._force_processor.left._cnt_s if self._force_processor is not None else 0
+        tare_r = self._force_processor.right._cnt_s if self._force_processor is not None else 0
+
+        payload = McapTickPayload(
+            ts_ns=ts_ns,
+            step=int(step),
+            dry_run=bool(self.config.dry_run),
+            gripper_mode=str(self.config.gripper_control_mode),
+            measured_16d=np.asarray(measured_16d, dtype=np.float64).reshape(16).copy(),
+            target_16d=np.asarray(target_16d, dtype=np.float64).reshape(16).copy(),
+            applied_16d=None
+            if applied_16d is None
+            else np.asarray(applied_16d, dtype=np.float64).reshape(16).copy(),
+            gripper_efforts_lr=self._last_gripper_efforts,
+            raw_force_6d=raw_f6,
+            comp_sensor_force_6d=comp_sensor_6d,
+            comp_base_force_6d=comp_base_6d,
+            asinh_force_6d=asinh_6d,
+            tare_counts_lr=(tare_l, tare_r),
+            left_eef_pose=self._last_eef_poses[0],
+            right_eef_pose=self._last_eef_poses[1],
+            decoded_anchor=decoded,
+            safety_result=result,
+            safety_violation=safety_violation,
+            raw_camera_bytes=dict(self._last_raw_camera_bytes) if self._last_raw_camera_bytes else None,
+            model_images_rgb=dict(self._last_model_images) if self._last_model_images else None,
+        )
+        self._mcap_recorder.record(payload)
 
     def hold(self) -> None:
         """Retain the last committed safe arm target without advancing motion."""
@@ -803,3 +1231,11 @@ class GalbotOneGolf(Robot):
             except Exception:
                 logger.exception("[GalbotOneGolf] Failed to close telemetry log file")
             self._telemetry_file = None
+
+        if self._mcap_recorder is not None:
+            recorder = self._mcap_recorder
+            self._mcap_recorder = None
+            try:
+                recorder.close()
+            except Exception:
+                logger.exception("[GalbotOneGolf] Failed to close MCAP recorder")
