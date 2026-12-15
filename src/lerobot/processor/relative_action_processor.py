@@ -62,11 +62,16 @@ def to_relative_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
     # broadcast over the action horizon. pi0/pi05 pass a 2D (B, state_dim) state and are unaffected.
     if state.ndim == 3:
         state = state[:, 0]
-    state_offset = state[..., :dims] * mask_t
+    n_shared = min(dims, state.shape[-1])
+    if dims > n_shared and bool(mask_t[n_shared:].any()):
+        raise ValueError(
+            f"Cannot apply relative offset to action dims >= state_dim ({state.shape[-1]})."
+        )
+    state_offset = state[..., :n_shared] * mask_t[:n_shared]
     if actions.ndim == 3:
         state_offset = state_offset.unsqueeze(-2)
     actions = actions.clone()
-    actions[..., :dims] -= state_offset
+    actions[..., :n_shared] -= state_offset
     return actions
 
 
@@ -91,11 +96,16 @@ def to_absolute_actions(actions: Tensor, state: Tensor, mask: Sequence[bool]) ->
     # broadcast over the action horizon. pi0/pi05 pass a 2D (B, state_dim) state and are unaffected.
     if state.ndim == 3:
         state = state[:, 0]
-    state_offset = state[..., :dims] * mask_t
+    n_shared = min(dims, state.shape[-1])
+    if dims > n_shared and bool(mask_t[n_shared:].any()):
+        raise ValueError(
+            f"Cannot apply relative offset to action dims >= state_dim ({state.shape[-1]})."
+        )
+    state_offset = state[..., :n_shared] * mask_t[:n_shared]
     if actions.ndim == 3:
         state_offset = state_offset.unsqueeze(-2)
     actions = actions.clone()
-    actions[..., :dims] += state_offset
+    actions[..., :n_shared] += state_offset
     return actions
 
 
@@ -119,25 +129,51 @@ class RelativeActionsProcessorStep(ProcessorStep):
     enabled: bool = False
     exclude_joints: list[str] = field(default_factory=list)
     action_names: list[str] | None = None
+    state_names: list[str] | None = None
     _last_state: torch.Tensor | None = field(default=None, init=False, repr=False)
     _count_queued_actions: Callable[[], int] | None = field(default=None, init=False, repr=False)
 
     def _build_mask(self, action_dim: int) -> list[bool]:
         if not self.exclude_joints or self.action_names is None:
-            return [True] * action_dim
+            mask = [True] * action_dim
+        else:
+            exclude_tokens = [str(name).lower() for name in self.exclude_joints if name]
+            if not exclude_tokens:
+                mask = [True] * action_dim
+            else:
+                mask = []
+                for name in self.action_names[:action_dim]:
+                    action_name = str(name).lower()
+                    is_excluded = any(
+                        token == action_name or token in action_name for token in exclude_tokens
+                    )
+                    mask.append(not is_excluded)
 
-        exclude_tokens = [str(name).lower() for name in self.exclude_joints if name]
-        if not exclude_tokens:
-            return [True] * action_dim
+                if len(mask) < action_dim:
+                    mask.extend([True] * (action_dim - len(mask)))
 
-        mask = []
-        for name in self.action_names[:action_dim]:
-            action_name = str(name).lower()
-            is_excluded = any(token == action_name or token in action_name for token in exclude_tokens)
-            mask.append(not is_excluded)
-
-        if len(mask) < action_dim:
-            mask.extend([True] * (action_dim - len(mask)))
+        # Fail fast if a relative (non-excluded) action dim would be subtracted from a semantically
+        # different state channel (e.g., chassis_angular_vel_z vs left_wrist_fx at dim 16).
+        if self.enabled and self.action_names is not None and self.state_names is not None:
+            mismatches = []
+            for idx, is_rel in enumerate(mask):
+                if not is_rel:
+                    continue
+                act_n = self.action_names[idx] if idx < len(self.action_names) else f"action[{idx}]"
+                if idx >= len(self.state_names):
+                    mismatches.append(f"dim {idx}: action={act_n!r} >= state_dim({len(self.state_names)})")
+                elif str(act_n) != str(self.state_names[idx]):
+                    mismatches.append(
+                        f"dim {idx}: action={act_n!r} != state={self.state_names[idx]!r}"
+                    )
+            if mismatches:
+                raise ValueError(
+                    "RelativeActionsProcessorStep detected non-excluded relative action dim(s) "
+                    "misaligned with observation.state ("
+                    + "; ".join(mismatches)
+                    + "). Add the mismatched channel keyword(s) (e.g. 'chassis') to "
+                    "relative_exclude_joints so they remain absolute."
+                )
 
         return mask
 
@@ -180,11 +216,14 @@ class RelativeActionsProcessorStep(ProcessorStep):
         return self._last_state
 
     def get_config(self) -> dict[str, Any]:
-        return {
+        cfg: dict[str, Any] = {
             "enabled": self.enabled,
             "exclude_joints": self.exclude_joints,
             "action_names": self.action_names,
         }
+        if self.state_names is not None:
+            cfg["state_names"] = self.state_names
+        return cfg
 
     def transform_features(
         self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]

@@ -1,0 +1,153 @@
+# Pi0.5 training config for Galbot G1 3-task parcel sorting (`data/{1,2,3}`):
+#   - 3 RGB cameras (`head_left`, `left_arm`, `right_arm`)
+#   - 28D observation.state: 16D dual-arm/gripper + 12D raw wrist 6D F/T (`wrist_effort`)
+#   - 17D action: 16D dual-arm/gripper + 1D chassis yaw angular velocity (`chassis_angular_vel_z`, rad/s)
+#   - Chunk-relative arm actions (`use_relative_actions: true`, `relative_exclude_joints: [gripper, chassis]`)
+#     matching `mcap-processor/configs/galbot_g1_ft12d_chassis.yaml` (`chunk_size: 50`, `stats: rel`)
+#   - Weighted chassis flow-matching loss (`chassis_loss_weight: 3.0`) + per-group loss logging (`loss_arm`, `loss_gripper`, `loss_chassis`)
+#   - Hierarchical 3-mode state dropout (`state_dropout_preserve_from_dim: 16`) so the policy leverages
+#     vision + 12D wrist F/T without overfitting to joint-angle shortcuts
+#
+# Launch example (adjust dataset.root, policy.path, output_dir, and GPU count):
+#   torchrun --nproc-per-node=3 $(which lerobot-train) \
+#       --config_path=configs/train_pi05_galbot_g1_ft12d_chassis.yaml
+
+dataset:
+  repo_id: local/galbot_g1_ft12d_chassis_view_28s_17a
+  root: /path/to/galbot_g1_ft12d_chassis_view_28s_17a
+  streaming: false
+  # Hold out ~5% per task (~3/3/4 eps out of 50/50/61) for eval_steps validation; set 0.0 + eval_steps: 0 to train on 100%
+  eval_split: 0.05
+  use_imagenet_stats: true
+  image_transforms:
+    enable: true
+    backend: gpu
+    gpu_compile: true
+    gpu_chunk_size: 32
+    max_num_transforms: 3
+    random_order: true
+    tfs:
+      brightness:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          brightness: [0.8, 1.2]
+      contrast:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          contrast: [0.8, 1.2]
+      saturation:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          saturation: [0.6, 1.4]
+      hue:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          hue: [-0.04, 0.04]
+      sharpness:
+        weight: 1.0
+        type: SharpnessJitter
+        kwargs:
+          sharpness: [0.5, 1.5]
+      affine:
+        weight: 0.0
+        type: RandomAffine
+        kwargs:
+          degrees: [0.0, 0.0]
+
+rename_map:
+  observation.images.head_left: observation.images.base_0_rgb
+  observation.images.left_arm: observation.images.left_wrist_0_rgb
+  observation.images.right_arm: observation.images.right_wrist_0_rgb
+
+policy:
+  path: lerobot/pi05_base
+  device: cuda
+  dtype: bfloat16
+  push_to_hub: false
+  gradient_checkpointing: true
+  vision_bf16_autocast_training: true
+  compile_model: false
+  # 3-task prompt (~20 tokens) + 28D discretized state (~84-112 tokens) + template (~8 tokens) -> 160 avoids truncation
+  tokenizer_max_length: 160
+
+  # Action & relative-action contract (dataset meta/stats.json == stats_rel.json with chunk_size=50)
+  chunk_size: 50
+  n_action_steps: 50
+  use_relative_actions: true
+  relative_exclude_joints: [gripper, chassis]
+
+  # Boost 1D chassis rotation loss weight relative to 16D arms/grippers (logged separately as loss_chassis)
+  chassis_loss_weight: 3.0
+
+  # Standard training-time RTC (15 steps @ 30 Hz = 500 ms latency headroom)
+  rtc_training_max_delay: 15
+
+  # Anti-state-shortcut regularization preserving trailing 12D wrist F/T [16:28]
+  state_dropout_prob: 0.20
+  state_joint_dropout_prob: 0.25
+  state_dropout_preserve_from_dim: 16
+  state_joint_noise_std: 0.02
+
+  # Training-only mild wrist camera dropout
+  wrist_camera_dropout_prob: 0.10
+  wrist_camera_keys:
+    - observation.images.left_wrist_0_rgb
+    - observation.images.right_wrist_0_rgb
+
+  # Differential VLM/Expert LR (Expert=5e-5 -> 5e-6, PaliGemma VLM/SigLIP=1e-5 -> 1e-6)
+  optimizer_lr: 5.0e-5
+  vlm_lr_multiplier: 0.2
+  optimizer_betas: [0.9, 0.95]
+  optimizer_eps: 1.0e-8
+  optimizer_weight_decay: 0.01
+  optimizer_grad_clip_norm: 1.0
+  optimizer_fused: true
+  scheduler_warmup_steps: 750
+  scheduler_decay_steps: 22000
+  scheduler_decay_lr: 5.0e-6
+
+use_policy_training_preset: true
+
+ema:
+  type: constant
+  decay: 0.999
+
+parallelism:
+  dp_replicate: 3
+  dp_shard: 1
+
+accelerator:
+  mixed_precision: bf16
+  gradient_accumulation:
+    steps: 1
+  ddp:
+    find_unused_parameters: true
+    gradient_as_bucket_view: true
+
+batch_size: 16
+steps: 22000
+num_workers: 6
+prefetch_factor: 4
+persistent_workers: true
+dataloader_multiprocessing_context: spawn
+seed: 1000
+tf32: true
+
+log_freq: 50
+eval_steps: 500
+env_eval_freq: 0
+save_checkpoint: true
+save_freq: 4400
+
+output_dir: outputs/train/pi05_galbot_g1_ft12d_chassis_28s_17a
+job_name: pi05_galbot_g1_ft12d_chassis_28s_17a
+
+trackio:
+  enable: true
+  project: galbot_g1_pi05_ft12d_chassis
+  disable_artifact: true
+  capture_console: true

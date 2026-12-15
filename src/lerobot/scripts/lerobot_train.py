@@ -154,6 +154,32 @@ def _make_image_augmentation(
     )
 
 
+def _set_processor_training(pipeline: Any, mode: bool) -> None:
+    """Toggle training-only behavior on processor steps that implement ``set_training``."""
+    for step in getattr(pipeline, "steps", ()):
+        setter = getattr(step, "set_training", None)
+        if callable(setter):
+            setter(mode)
+
+
+@contextmanager
+def _processor_eval_mode(pipeline: Any) -> Iterator[None]:
+    """Temporarily switch stateful/stochastic processor steps to eval mode."""
+    steps = getattr(pipeline, "steps", ())
+    prev_states = [
+        (step, bool(step.training))
+        for step in steps
+        if callable(getattr(step, "set_training", None)) and hasattr(step, "training")
+    ]
+    for step, _ in prev_states:
+        step.set_training(False)
+    try:
+        yield
+    finally:
+        for step, prev in prev_states:
+            step.set_training(prev)
+
+
 def _preprocess_dataset_batch(
     batch: dict[str, Any],
     camera_keys: list[str],
@@ -679,11 +705,14 @@ def train(cfg: TrainPipelineConfig) -> None:
             preprocessor_overrides["normalizer_processor"]["stats"] = processor_dataset_stats
             postprocessor_overrides["unnormalizer_processor"]["stats"] = processor_dataset_stats
         if getattr(active_cfg, "use_relative_actions", False):
-            preprocessor_overrides["relative_actions_processor"] = {
+            rel_override: dict[str, Any] = {
                 "enabled": True,
                 "exclude_joints": getattr(active_cfg, "relative_exclude_joints", []),
                 "action_names": getattr(active_cfg, "action_feature_names", None),
             }
+            if getattr(active_cfg, "state_feature_names", None) is not None:
+                rel_override["state_names"] = getattr(active_cfg, "state_feature_names", None)
+            preprocessor_overrides["relative_actions_processor"] = rel_override
             postprocessor_overrides["absolute_actions_processor"] = {"enabled": True}
         processor_kwargs["preprocessor_overrides"] = preprocessor_overrides
         processor_kwargs["postprocessor_overrides"] = postprocessor_overrides
@@ -794,6 +823,7 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     dl_iter = cycle(dataloader)
     policy.train()
+    _set_processor_training(preprocessor, True)
 
     train_metrics = {
         # Per-rank loss reflects only one shard of the global batch; mean recovers the loss the
@@ -904,7 +934,7 @@ def train(cfg: TrainPipelineConfig) -> None:
             policy.eval()
             eval_loss_sum = 0.0
             n_eval_batches = 0
-            with torch.no_grad(), accelerator.autocast():
+            with _processor_eval_mode(preprocessor), torch.no_grad(), accelerator.autocast():
                 for eval_batch in eval_dataloader:
                     eval_batch = _preprocess_dataset_batch(
                         eval_batch, dataset.meta.camera_keys, cfg.rename_map, preprocessor
@@ -928,18 +958,19 @@ def train(cfg: TrainPipelineConfig) -> None:
             if is_main_process():
                 logging.info(f"Checkpoint policy after step {step}")
             checkpoint_dir = get_step_checkpoint_dir(cfg.output_dir, cfg.steps, step)
-            save_checkpoint(
-                checkpoint_dir=checkpoint_dir,
-                step=step,
-                cfg=cfg,
-                policy=policy,
-                optimizer=optimizer,
-                scheduler=lr_scheduler,
-                preprocessor=preprocessor,
-                postprocessor=postprocessor,
-                accelerator=accelerator,
-                ema=ema,
-            )
+            with _processor_eval_mode(preprocessor):
+                save_checkpoint(
+                    checkpoint_dir=checkpoint_dir,
+                    step=step,
+                    cfg=cfg,
+                    policy=policy,
+                    optimizer=optimizer,
+                    scheduler=lr_scheduler,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    accelerator=accelerator,
+                    ema=ema,
+                )
             if is_main_process():
                 update_last_checkpoint(checkpoint_dir)
                 if cfg.save_checkpoint_to_hub:
@@ -964,6 +995,7 @@ def train(cfg: TrainPipelineConfig) -> None:
                 # other ranks wait at the barrier below) and is exactly undone afterwards, so the live
                 # weights stay in sync across ranks.
                 with (
+                    _processor_eval_mode(preprocessor),
                     ema.average_parameters(eval_policy_model) if ema is not None else nullcontext(),
                     _make_eval_envs(cfg.env, cfg.eval) as eval_env,
                     torch.no_grad(),

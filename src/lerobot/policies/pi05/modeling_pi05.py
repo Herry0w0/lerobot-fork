@@ -16,6 +16,7 @@
 
 import builtins
 import logging
+import math
 from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -141,19 +142,71 @@ def _reduce_training_rtc_loss(
     losses: Tensor,
     loss_mask: Tensor | None,
     reduction: str,
+    dim_weights: Tensor | None = None,
 ) -> Tensor:
     """Average flow loss over actions not in `loss_mask` (clean RTC prefix and padded steps)."""
     if reduction not in {"mean", "none"}:
         raise ValueError(f"Unsupported loss reduction: {reduction!r}")
-    if loss_mask is None:
-        return losses.mean() if reduction == "mean" else losses.mean(dim=(1, 2))
+    if dim_weights is None:
+        if loss_mask is None:
+            return losses.mean() if reduction == "mean" else losses.mean(dim=(1, 2))
 
-    valid_mask = (~loss_mask).unsqueeze(-1).expand_as(losses)
+        valid_mask = (~loss_mask).unsqueeze(-1).expand_as(losses)
+        if reduction == "none":
+            numerator = (losses * valid_mask).sum(dim=(1, 2))
+            denominator = valid_mask.sum(dim=(1, 2))
+            return numerator / denominator.clamp(min=1)
+        return (losses * valid_mask).sum() / valid_mask.sum().clamp(min=1)
+
+    w = dim_weights.to(device=losses.device, dtype=losses.dtype).view(1, 1, -1)
+    if loss_mask is None:
+        weight_mask = w.expand_as(losses)
+    else:
+        weight_mask = (~loss_mask).unsqueeze(-1).to(dtype=losses.dtype) * w
+    weighted_losses = losses * weight_mask
     if reduction == "none":
-        numerator = (losses * valid_mask).sum(dim=(1, 2))
-        denominator = valid_mask.sum(dim=(1, 2))
-        return numerator / denominator.clamp(min=1)
-    return (losses * valid_mask).sum() / valid_mask.sum().clamp(min=1)
+        return weighted_losses.sum(dim=(1, 2)) / weight_mask.sum(dim=(1, 2)).clamp(min=1e-8)
+    return weighted_losses.sum() / weight_mask.sum().clamp(min=1e-8)
+
+
+def _resolve_wrist_camera_indices(config: Any, present_img_keys: list[str]) -> list[int]:
+    explicit = getattr(config, "wrist_camera_keys", None)
+    if explicit is not None:
+        explicit_set = set(explicit)
+        return [i for i, k in enumerate(present_img_keys) if k in explicit_set]
+    return [
+        i
+        for i, k in enumerate(present_img_keys)
+        if any(tok in k.lower() for tok in ("wrist", "left_arm", "right_arm"))
+    ]
+
+
+def _resolve_action_dim_groups(config: Any, action_dim: int) -> tuple[list[int], list[int], list[int]]:
+    """Partition action dims into (arm_dims, gripper_dims, chassis_dims) using metadata or config."""
+    names = getattr(config, "action_feature_names", None)
+    explicit_chassis = getattr(config, "chassis_action_dim", None)
+    chassis_dims: list[int] = []
+    gripper_dims: list[int] = []
+    arm_dims: list[int] = []
+
+    if names is not None and len(names) >= action_dim:
+        for i, raw_name in enumerate(names[:action_dim]):
+            nl = str(raw_name).lower()
+            if explicit_chassis is not None and i == explicit_chassis:
+                chassis_dims.append(i)
+            elif "chassis" in nl or "base_vel" in nl or "base_yaw" in nl:
+                chassis_dims.append(i)
+            elif "gripper" in nl:
+                gripper_dims.append(i)
+            else:
+                arm_dims.append(i)
+    elif explicit_chassis is not None and 0 <= explicit_chassis < action_dim:
+        chassis_dims = [explicit_chassis]
+        arm_dims = [i for i in range(action_dim) if i != explicit_chassis]
+    else:
+        arm_dims = list(range(action_dim))
+
+    return arm_dims, gripper_dims, chassis_dims
 
 
 def _no_grad_if(enabled: bool):
@@ -374,12 +427,14 @@ class PaliGemmaWithExpertModel(
         image_size: int = DEFAULT_IMAGE_SIZE,
         freeze_vision_encoder: bool = False,
         train_expert_only: bool = False,
+        vision_bf16_autocast_training: bool = False,
     ):
         if use_adarms is None:
             use_adarms = [False, False]
         super().__init__()
         self.freeze_vision_encoder = freeze_vision_encoder
         self.train_expert_only = train_expert_only
+        self.vision_bf16_autocast_training = vision_bf16_autocast_training
 
         vlm_config_hf = CONFIG_MAPPING["paligemma"]()
         vlm_config_hf._vocab_size = 257152  # noqa: SLF001
@@ -498,7 +553,11 @@ class PaliGemmaWithExpertModel(
 
     def _vision_autocast(self, image: torch.Tensor) -> bool:
         """Whether to run the vision tower in bfloat16 for this call."""
-        return not self.training and self.precision == torch.bfloat16 and image.device.type == "cuda"
+        return (
+            (not self.training or self.vision_bf16_autocast_training)
+            and self.precision == torch.bfloat16
+            and image.device.type == "cuda"
+        )
 
     def embed_language_tokens(self, tokens: torch.Tensor):
         return self.paligemma.model.language_model.get_input_embeddings()(tokens)
@@ -659,6 +718,7 @@ class PI05Pytorch(nn.Module):  # see openpi `PI0Pytorch`
             image_size=config.image_resolution[0],
             freeze_vision_encoder=config.freeze_vision_encoder,
             train_expert_only=config.train_expert_only,
+            vision_bf16_autocast_training=getattr(config, "vision_bf16_autocast_training", False),
         )
         self.paligemma_with_expert.fp32_joint_attention = self.fp32_joint_attention
 
@@ -1305,8 +1365,27 @@ class PI05Policy(PreTrainedPolicy):
 
         return fixed_state_dict
 
-    def get_optim_params(self) -> dict:
-        return self.parameters()
+    def get_optim_params(self) -> Any:
+        vlm_mult = float(getattr(self.config, "vlm_lr_multiplier", 1.0))
+        if math.isclose(vlm_mult, 1.0, rel_tol=0.0, abs_tol=1e-9):
+            return self.parameters()
+
+        vlm_params: list[nn.Parameter] = []
+        expert_params: list[nn.Parameter] = []
+        for name, param in self.named_parameters():
+            if not param.requires_grad:
+                continue
+            if name.startswith("model.paligemma_with_expert.paligemma."):
+                vlm_params.append(param)
+            else:
+                expert_params.append(param)
+
+        groups: list[dict[str, Any]] = []
+        if expert_params:
+            groups.append({"params": expert_params, "lr": self.config.optimizer_lr})
+        if vlm_params:
+            groups.append({"params": vlm_params, "lr": self.config.optimizer_lr * vlm_mult})
+        return groups if groups else self.parameters()
 
     def reset(self):
         """Reset internal state at the shared boundary of a batched rollout.
@@ -1422,6 +1501,22 @@ class PI05Policy(PreTrainedPolicy):
                 mask_shape = img.shape[:2] if is_video else (bsize,)
                 mask = torch.ones(mask_shape, dtype=torch.bool, device=device)
             img_masks.append(mask)
+
+        # Training-only wrist camera dropout: mask wrist tokens via img_mask=False + SigLIP padding (-1.0)
+        wrist_drop_prob = float(getattr(self.config, "wrist_camera_dropout_prob", 0.0))
+        if getattr(self, "training", False) and wrist_drop_prob > 0.0 and images:
+            wrist_indices = _resolve_wrist_camera_indices(self.config, present_img_keys)
+            if wrist_indices:
+                bsize = images[0].shape[0]
+                drop_wrist = torch.rand(bsize, device=device) < wrist_drop_prob
+                if drop_wrist.any():
+                    for idx in wrist_indices:
+                        cam_img = images[idx]
+                        cam_mask = img_masks[idx]
+                        drop_img_view = drop_wrist.view(bsize, *([1] * (cam_img.ndim - 1)))
+                        images[idx] = torch.where(drop_img_view, torch.full_like(cam_img, -1.0), cam_img)
+                        drop_mask_view = drop_wrist.view(bsize, *([1] * (cam_mask.ndim - 1)))
+                        img_masks[idx] = cam_mask & (~drop_mask_view)
 
         # Create image features not present in the batch as fully 0 padded images
         for _num_empty_cameras in range(len(missing_img_keys)):
@@ -1607,14 +1702,29 @@ class PI05Policy(PreTrainedPolicy):
         else:
             valid_mask = (~loss_mask).unsqueeze(-1).expand_as(losses)
             loss_per_dim = (losses * valid_mask).sum(dim=(0, 1)) / valid_mask.sum(dim=(0, 1)).clamp(min=1)
-        loss_dict = {"loss_per_dim": loss_per_dim.detach().cpu().numpy().tolist()}
+        loss_dict: dict[str, Any] = {"loss_per_dim": loss_per_dim.detach().cpu().numpy().tolist()}
+
+        arm_dims, gripper_dims, chassis_dims = _resolve_action_dim_groups(self.config, original_action_dim)
+        dim_weights: Tensor | None = None
+        chassis_w = float(getattr(self.config, "chassis_loss_weight", 1.0))
+        if chassis_dims:
+            loss_dict["loss_chassis"] = loss_per_dim[chassis_dims].mean().item()
+            if arm_dims:
+                loss_dict["loss_arm"] = loss_per_dim[arm_dims].mean().item()
+            if gripper_dims:
+                loss_dict["loss_gripper"] = loss_per_dim[gripper_dims].mean().item()
+            if not math.isclose(chassis_w, 1.0, rel_tol=0.0, abs_tol=1e-9):
+                dim_weights = torch.ones(original_action_dim, device=losses.device, dtype=losses.dtype)
+                dim_weights[chassis_dims] = chassis_w
 
         if reduction == "none":
-            per_sample_loss = _reduce_training_rtc_loss(losses, loss_mask, reduction="none")
+            per_sample_loss = _reduce_training_rtc_loss(
+                losses, loss_mask, reduction="none", dim_weights=dim_weights
+            )
             loss_dict["loss"] = per_sample_loss.mean().item()
             return per_sample_loss, loss_dict
 
-        loss = _reduce_training_rtc_loss(losses, loss_mask, reduction="mean")
+        loss = _reduce_training_rtc_loss(losses, loss_mask, reduction="mean", dim_weights=dim_weights)
         loss_dict["loss"] = loss.item()
         return loss, loss_dict
 

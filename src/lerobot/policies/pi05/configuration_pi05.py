@@ -15,6 +15,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 
@@ -72,6 +73,25 @@ class PI05Config(PreTrainedConfig):
     relative_exclude_joints: list[str] = field(default_factory=lambda: ["gripper"])
     # Populated at runtime from dataset metadata by make_policy.
     action_feature_names: list[str] | None = None
+    state_feature_names: list[str] | None = None
+
+    # Optional chassis velocity action weighting (defaults to 1.0 = stock unweighted MSE).
+    # When None, chassis dim is auto-resolved from action_feature_names containing "chassis".
+    chassis_action_dim: int | None = None
+    chassis_loss_weight: float = 1.0
+
+    # Training-only hierarchical state regularization (anti-state-shortcut while preserving wrist F/T):
+    # - state_dropout_prob: drop the entire State: block from the prompt.
+    # - state_joint_dropout_prob: drop [0:state_dropout_preserve_from_dim] joints and emit Force: <trailing dims>.
+    # - state_joint_noise_std: Gaussian jitter in normalized [-1, 1] space on joints [0:preserve_from_dim].
+    state_dropout_prob: float = 0.0
+    state_joint_dropout_prob: float = 0.0
+    state_dropout_preserve_from_dim: int | None = None
+    state_joint_noise_std: float = 0.0
+
+    # Training-only wrist camera dropout (masks wrist camera tokens via img_mask=False + -1.0 fill).
+    wrist_camera_dropout_prob: float = 0.0
+    wrist_camera_keys: list[str] | None = None
 
     # Real-Time Chunking (RTC) configuration
     rtc_config: RTCConfig | None = None
@@ -99,6 +119,9 @@ class PI05Config(PreTrainedConfig):
 
     # Training settings
     gradient_checkpointing: bool = False  # Enable gradient checkpointing for memory optimization
+    vision_bf16_autocast_training: bool = (
+        False  # Run SigLIP vision tower matmuls under CUDA BF16 autocast during training (weights stay FP32)
+    )
     compile_model: bool = False  # Whether to use torch.compile for model optimization
     compile_mode: str = "max-autotune"  # Torch compile mode
     device: str | None = None  # Device to use for the model (None = auto-detect)
@@ -109,6 +132,7 @@ class PI05Config(PreTrainedConfig):
 
     # Optimizer settings: see openpi `AdamW`
     optimizer_lr: float = 2.5e-5  # see openpi `CosineDecaySchedule: peak_lr`
+    vlm_lr_multiplier: float = 1.0  # Relative LR scale for PaliGemma VLM + SigLIP vision tower
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
     optimizer_eps: float = 1e-8
     optimizer_weight_decay: float = 0.01
@@ -152,6 +176,72 @@ class PI05Config(PreTrainedConfig):
         if self.memory_temporal_attention_every < 1:
             raise ValueError("memory_temporal_attention_every must be at least 1")
 
+        if self.vlm_lr_multiplier <= 0.0:
+            raise ValueError(f"vlm_lr_multiplier must be > 0, got {self.vlm_lr_multiplier}")
+        if self.chassis_action_dim is not None and not 0 <= self.chassis_action_dim < self.max_action_dim:
+            raise ValueError(
+                f"chassis_action_dim ({self.chassis_action_dim}) must be in [0, {self.max_action_dim})"
+            )
+        if self.chassis_loss_weight < 0.0:
+            raise ValueError(f"chassis_loss_weight must be >= 0, got {self.chassis_loss_weight}")
+
+        if not 0.0 <= self.state_dropout_prob <= 1.0:
+            raise ValueError(f"state_dropout_prob must be in [0.0, 1.0], got {self.state_dropout_prob}")
+        if not 0.0 <= self.state_joint_dropout_prob <= 1.0:
+            raise ValueError(
+                f"state_joint_dropout_prob must be in [0.0, 1.0], got {self.state_joint_dropout_prob}"
+            )
+        if self.state_dropout_prob + self.state_joint_dropout_prob > 1.0 + 1e-9:
+            raise ValueError(
+                "state_dropout_prob + state_joint_dropout_prob must be <= 1.0, got "
+                f"{self.state_dropout_prob} + {self.state_joint_dropout_prob}"
+            )
+        if (
+            self.state_dropout_preserve_from_dim is not None
+            and not 0 <= self.state_dropout_preserve_from_dim <= self.max_state_dim
+        ):
+            raise ValueError(
+                f"state_dropout_preserve_from_dim ({self.state_dropout_preserve_from_dim}) must be in "
+                f"[0, {self.max_state_dim}]"
+            )
+        if self.state_joint_dropout_prob > 0.0 and (
+            self.state_dropout_preserve_from_dim is None or self.state_dropout_preserve_from_dim <= 0
+        ):
+            raise ValueError(
+                "state_joint_dropout_prob > 0 requires state_dropout_preserve_from_dim > 0 "
+                "(e.g. 16 to drop 16D robot joints while preserving trailing 12D wrist F/T)."
+            )
+        if self.state_joint_noise_std < 0.0:
+            raise ValueError(f"state_joint_noise_std must be >= 0, got {self.state_joint_noise_std}")
+        if not 0.0 <= self.wrist_camera_dropout_prob <= 1.0:
+            raise ValueError(
+                f"wrist_camera_dropout_prob must be in [0.0, 1.0], got {self.wrist_camera_dropout_prob}"
+            )
+        self._ensure_chassis_excluded_from_relative()
+
+    def _ensure_chassis_excluded_from_relative(self) -> None:
+        has_chassis_name = any("chassis" in str(name).lower() for name in (self.action_feature_names or []))
+        if (self.chassis_action_dim is not None or has_chassis_name) and not any(
+            str(joint).lower() == "chassis" for joint in self.relative_exclude_joints
+        ):
+            self.relative_exclude_joints = [*self.relative_exclude_joints, "chassis"]
+
+    def set_dataset_feature_metadata(self, ds_features: dict[str, dict[str, Any]]) -> None:
+        """Sync observation.state shape & names from dataset metadata (prevents pi05_base 32D overwrite)."""
+        if OBS_STATE in ds_features:
+            state_meta = ds_features[OBS_STATE]
+            shape = tuple(state_meta["shape"])
+            if self.input_features is not None:
+                self.input_features[OBS_STATE] = PolicyFeature(type=FeatureType.STATE, shape=shape)
+            raw_state_names = state_meta.get("names")
+            if isinstance(raw_state_names, dict) and all(
+                isinstance(group, (list, tuple)) for group in raw_state_names.values()
+            ):
+                raw_state_names = [name for group in raw_state_names.values() for name in group]
+            if isinstance(raw_state_names, (list, tuple)):
+                self.state_feature_names = [str(n) for n in raw_state_names]
+        self._ensure_chassis_excluded_from_relative()
+
     def validate_features(self) -> None:
         """Validate and set up input/output features."""
         if self.input_features is None or self.output_features is None:
@@ -180,6 +270,20 @@ class PI05Config(PreTrainedConfig):
                 shape=(self.max_action_dim,),  # Padded to max_action_dim
             )
             self.output_features[ACTION] = action_feature
+
+        state_dim = int(self.input_features[OBS_STATE].shape[0])
+        action_dim = int(self.output_features[ACTION].shape[0])
+        if state_dim > self.max_state_dim:
+            raise ValueError(
+                f"observation.state dim ({state_dim}) exceeds max_state_dim ({self.max_state_dim})."
+            )
+        if action_dim > self.max_action_dim:
+            raise ValueError(f"action dim ({action_dim}) exceeds max_action_dim ({self.max_action_dim}).")
+        if self.chassis_action_dim is not None and self.chassis_action_dim >= action_dim:
+            raise ValueError(
+                f"chassis_action_dim ({self.chassis_action_dim}) must be < action dim ({action_dim})."
+            )
+        self._ensure_chassis_excluded_from_relative()
 
     def get_optimizer_preset(self) -> AdamWConfig:
         return AdamWConfig(
