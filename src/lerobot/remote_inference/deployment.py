@@ -127,15 +127,22 @@ def load_deployment(cfg: ServerConfig) -> tuple[PolicyRunner, str]:
     path = resolve_artifact(cfg.model.repo_or_path, cfg.model.revision)
     artifacts = {"checkpoint": path}
     policy_cfg = PreTrainedConfig.from_pretrained(path, trust_remote_code=cfg.model.trust_remote_code)
+    cfg_field_names = {field.name for field in fields(policy_cfg)}
+    overrides: dict[str, Any] = {}
     execution_steps = cfg.execution.n_action_steps
     if execution_steps is not None:
-        if "n_action_steps" not in {field.name for field in fields(policy_cfg)}:
+        if "n_action_steps" not in cfg_field_names:
             raise ValueError("This checkpoint config has no configurable n_action_steps execution slice")
         prediction_steps = getattr(policy_cfg, "chunk_size", None)
         if isinstance(prediction_steps, int) and execution_steps > prediction_steps:
             raise ValueError("execution.n_action_steps exceeds the checkpoint prediction horizon")
+        overrides["n_action_steps"] = execution_steps
+    if cfg.model.compile_model is not None:
+        if "compile_model" not in cfg_field_names:
+            raise ValueError("This checkpoint config has no configurable compile_model setting")
+        overrides["compile_model"] = cfg.model.compile_model
+    if overrides:
         # Re-run the policy's own config validation without modifying saved files.
-        overrides: dict[str, Any] = {"n_action_steps": execution_steps}
         policy_cfg = replace(policy_cfg, **overrides)
     policy_cfg.pretrained_path = path
     policy_cfg.device = cfg.model.device

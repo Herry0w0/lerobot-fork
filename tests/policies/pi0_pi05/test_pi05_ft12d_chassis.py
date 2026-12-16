@@ -69,16 +69,17 @@ ACTION_NAMES_17 = ARM_NAMES_16 + ["chassis_angular_vel_z"]
 
 
 def _make_28s_17a_config(**overrides) -> PI05Config:
-    cfg = PI05Config(
-        device="cpu",
-        chunk_size=10,
-        n_action_steps=10,
-        use_relative_actions=True,
-        relative_exclude_joints=["gripper", "chassis"],
-        action_feature_names=list(ACTION_NAMES_17),
-        state_feature_names=list(STATE_NAMES_28),
-        **overrides,
-    )
+    defaults: dict = {
+        "device": "cpu",
+        "chunk_size": 10,
+        "n_action_steps": 10,
+        "use_relative_actions": True,
+        "relative_exclude_joints": ["gripper", "chassis"],
+        "action_feature_names": list(ACTION_NAMES_17),
+        "state_feature_names": list(STATE_NAMES_28),
+    }
+    defaults.update(overrides)
+    cfg = PI05Config(**defaults)
     cfg.input_features = {
         OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(28,)),
         "observation.images.base_0_rgb": PolicyFeature(type=FeatureType.VISUAL, shape=(3, 224, 224)),
@@ -652,3 +653,163 @@ def test_physical_eval_17d_chassis_yaw_integral_and_per_task_breakdown(tmp_path:
         offline_physical_eval_freq=100,
     )
     cfg_ok.validate()
+
+
+def test_policy_runner_enforces_28d_state_feature_names_and_server_yaml_parses():
+    import draccus
+
+    from lerobot.inference import ExecutionMode, FeatureSpec, PolicyRunner
+    from lerobot.policies.rtc.configuration_rtc import RTCConfig
+    from lerobot.remote_inference import ServerConfig
+
+    # Verify the production 28D/17D server YAML parses cleanly via draccus.
+    yaml_path = (
+        Path(__file__).resolve().parents[3] / "configs" / "remote_server_pi05_galbot_g1_ft12d_chassis.yaml"
+    )
+    with draccus.config_type("yaml"):
+        server_cfg = draccus.parse(ServerConfig, config_path=str(yaml_path), args=[])
+    assert server_cfg.deployment == "galbot_g1_ft12d_chassis_pi05"
+    assert server_cfg.model.compile_model is False
+    assert server_cfg.execution.supported_modes == ["rtc_trained", "chunk"]
+    assert server_cfg.execution.rtc.enabled is True
+    assert server_cfg.execution.rtc.mode == "trained"
+    assert server_cfg.execution.rtc.execution_horizon == 20
+    assert server_cfg.action_feature is not None
+    assert server_cfg.action_feature.shape == (17,)
+    assert server_cfg.action_feature.names == tuple(ACTION_NAMES_17)
+    state_spec = next(f for f in server_cfg.features if f.name == OBS_STATE)
+    assert state_spec.shape == (28,)
+    assert state_spec.names == tuple(STATE_NAMES_28)
+
+    # Build a lightweight stub policy to exercise PolicyRunner's state_feature_names contract.
+    cfg = _make_28s_17a_config(
+        rtc_training_max_delay=15,
+        chunk_size=50,
+        n_action_steps=50,
+    )
+    cfg.rtc_config = RTCConfig(enabled=True, mode="trained", execution_horizon=20)
+    pol = _StubPolicy(cfg, torch.ones(17))
+    rel = RelativeActionsProcessorStep(
+        enabled=True,
+        exclude_joints=["gripper", "chassis"],
+        action_names=list(ACTION_NAMES_17),
+        state_names=list(STATE_NAMES_28),
+    )
+    pre = PolicyProcessorPipeline(steps=[rel], name="pre")
+    post = PolicyProcessorPipeline(
+        steps=[AbsoluteActionsProcessorStep(enabled=True, relative_step=rel)],
+        name="post",
+    )
+
+    # Matching 28D state names + 17D action names -> accepted.
+    runner = PolicyRunner(
+        pol,
+        pre,
+        post,
+        action_interval=1.0 / 30.0,
+        features=tuple(server_cfg.features),
+        action_feature=server_cfg.action_feature,
+        modes=(ExecutionMode.RTC_TRAINED, ExecutionMode.CHUNK),
+        robot_type="galbot_one_golf",
+        language_enabled=False,
+    )
+    assert runner.capabilities.training_max_delay == 15
+
+    # Swapping left/right wrist F/T channels in observation.state.names -> rejected at startup!
+    swapped_state_names = tuple(STATE_NAMES_28[:16] + STATE_NAMES_28[22:28] + STATE_NAMES_28[16:22])
+    bad_features = tuple(
+        FeatureSpec(
+            name=f.name,
+            shape=f.shape,
+            dtype=f.dtype,
+            kind=f.kind,
+            names=swapped_state_names if f.name == OBS_STATE else f.names,
+            semantics=f.semantics,
+        )
+        for f in server_cfg.features
+    )
+    with pytest.raises(ValueError, match="state_feature_names"):
+        PolicyRunner(
+            pol,
+            pre,
+            post,
+            action_interval=1.0 / 30.0,
+            features=bad_features,
+            action_feature=server_cfg.action_feature,
+            modes=(ExecutionMode.RTC_TRAINED, ExecutionMode.CHUNK),
+            robot_type="galbot_one_golf",
+            language_enabled=False,
+        )
+
+    # Omitting observation.state.names -> also rejected when checkpoint declares state_feature_names.
+    unnamed_features = tuple(
+        FeatureSpec(
+            name=f.name,
+            shape=f.shape,
+            dtype=f.dtype,
+            kind=f.kind,
+            names=() if f.name == OBS_STATE else f.names,
+            semantics=f.semantics,
+        )
+        for f in server_cfg.features
+    )
+    with pytest.raises(ValueError, match="state_feature_names"):
+        PolicyRunner(
+            pol,
+            pre,
+            post,
+            action_interval=1.0 / 30.0,
+            features=unnamed_features,
+            action_feature=server_cfg.action_feature,
+            modes=(ExecutionMode.RTC_TRAINED, ExecutionMode.CHUNK),
+            robot_type="galbot_one_golf",
+            language_enabled=False,
+        )
+
+
+def test_load_deployment_compile_model_override(tmp_path: Path, monkeypatch):
+    from lerobot.inference import FeatureSpec
+    from lerobot.policies.act.modeling_act import ACTPolicy
+    from lerobot.remote_inference import ExecutionConfig, ModelConfig, ServerConfig
+    from lerobot.remote_inference import deployment as serving
+    from lerobot.transport import ZenohConfig
+    from tests.inference.policy_helpers import processors, tiny_config
+
+    # Checkpoint without compile_model field (ACT) must reject compile_model override cleanly.
+    ckpt = tmp_path / "act_ckpt"
+    act_cfg = tiny_config()
+    ACTPolicy(act_cfg).save_pretrained(ckpt)
+    pre, post = processors(act_cfg)
+    pre.save_pretrained(ckpt)
+    post.save_pretrained(ckpt)
+
+    cfg = ServerConfig(
+        deployment="act_test",
+        model=ModelConfig(repo_or_path=str(ckpt), device="cpu", tf32=None, compile_model=True),
+        execution=ExecutionConfig(warmup_calls=1),
+        zenoh=ZenohConfig(listen_endpoints=["tcp/127.0.0.1:7447"]),
+        semantics="radians",
+        features=[FeatureSpec(key, (3,), "float32", semantics="radians") for key in act_cfg.input_features],
+        action_feature=FeatureSpec("action", (3,), "float32", semantics="radians"),
+    )
+    with pytest.raises(ValueError, match="compile_model"):
+        serving.load_deployment(cfg)
+
+    # Checkpoint with compile_model field receives the override before from_pretrained is called.
+    seen: list[bool] = []
+    pi05_cfg = _make_28s_17a_config(compile_model=False, push_to_hub=False)
+
+    monkeypatch.setattr(
+        serving.PreTrainedConfig, "from_pretrained", classmethod(lambda cls, *a, **k: pi05_cfg)
+    )
+
+    def _capture_from_pretrained(path, config):
+        seen.append(config.compile_model)
+        raise RuntimeError("stop-after-capture")
+
+    monkeypatch.setattr(
+        serving, "get_policy_class", lambda name: SimpleNamespace(from_pretrained=_capture_from_pretrained)
+    )
+    with pytest.raises(RuntimeError, match="stop-after-capture"):
+        serving.load_deployment(cfg)
+    assert seen == [True]

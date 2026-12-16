@@ -1,0 +1,120 @@
+# Remote inference server config for modified Pi0.5 (Galbot G1 3-task, 28D state + 17D chassis action):
+# - 3 RGB cameras strictly 224x224 uint8 (clients MUST apply aspect-preserving letterbox resize_with_pad)
+# - 28D observation.state: 16D dual-arm joints/grippers + 12D raw wrist 6D F/T (no gravity/bias taring)
+# - 17D action: 16D dual-arm joints/grippers + 1D chassis yaw angular velocity (`chassis_angular_vel_z`, rad/s)
+#   * Relative arm joints (`use_relative_actions: true`, `relative_exclude_joints: [gripper, chassis]`) are
+#     converted back to canonical absolute targets on the server; RTC re-anchoring preserves absolute grippers/chassis
+# - Standard training-time RTC (`rtc_training_max_delay: 15`, 500 ms @ 30 Hz)
+# - Localhost-only Zenoh endpoint (external clients connect via SSH tunnel: ssh -N -L 7447:127.0.0.1:7447 <host>)
+
+deployment: galbot_g1_ft12d_chassis_pi05
+
+model:
+  # Points to the latest EMA checkpoint by default; override via CLI, e.g.:
+  #   --model.repo_or_path=/mnt/data3/jiangxirui/train_outputs/pi05_galbot_g1_ft12d_chassis_28s_17a_2gpu/checkpoints/031200/pretrained_model_ema
+  repo_or_path: /mnt/data3/jiangxirui/train_outputs/pi05_galbot_g1_ft12d_chassis_28s_17a_2gpu/checkpoints/last/pretrained_model_ema
+  revision: null
+  device: cuda
+  trust_remote_code: false
+  tf32: true
+  # Keep false for fast startup (~113 ms/chunk on RTX 6000D); set --model.compile_model=true for lowest steady-state latency.
+  compile_model: false
+
+execution:
+  supported_modes: [rtc_trained, chunk]
+  action_fps: 30.0
+  rtc:
+    enabled: true
+    mode: trained
+    # Must satisfy rtc_training_max_delay (15) <= execution_horizon <= chunk_size - rtc_training_max_delay (35).
+    execution_horizon: 20
+  action_deadline_s: 5.0
+  idle_timeout_s: 10.0
+  warmup_calls: 2
+
+language:
+  enabled: false
+  deadline_s: 60.0
+
+zenoh:
+  mode: peer
+  listen_endpoints: [tcp/127.0.0.1:7447]
+
+semantics: galbot-g1-ft12d-chassis-28s-17a-v1
+robot_type: galbot_one_golf
+
+features:
+  - name: observation.images.base_0_rgb
+    shape: [224, 224, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-head-left-letterbox-224-v1
+  - name: observation.images.left_wrist_0_rgb
+    shape: [224, 224, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-left-arm-letterbox-224-v1
+  - name: observation.images.right_wrist_0_rgb
+    shape: [224, 224, 3]
+    dtype: uint8
+    kind: rgb
+    semantics: rgb-right-arm-letterbox-224-v1
+  - name: observation.state
+    shape: [28]
+    dtype: float32
+    names:
+      - left_arm_joint1
+      - left_arm_joint2
+      - left_arm_joint3
+      - left_arm_joint4
+      - left_arm_joint5
+      - left_arm_joint6
+      - left_arm_joint7
+      - left_arm_gripper
+      - right_arm_joint1
+      - right_arm_joint2
+      - right_arm_joint3
+      - right_arm_joint4
+      - right_arm_joint5
+      - right_arm_joint6
+      - right_arm_joint7
+      - right_arm_gripper
+      - left_wrist_fx
+      - left_wrist_fy
+      - left_wrist_fz
+      - left_wrist_tx
+      - left_wrist_ty
+      - left_wrist_tz
+      - right_wrist_fx
+      - right_wrist_fy
+      - right_wrist_fz
+      - right_wrist_tx
+      - right_wrist_ty
+      - right_wrist_tz
+    semantics: galbot-g1-16q-12raw-ft-v1
+
+action_feature:
+  name: action
+  shape: [17]
+  dtype: float32
+  names:
+    - left_arm_joint1
+    - left_arm_joint2
+    - left_arm_joint3
+    - left_arm_joint4
+    - left_arm_joint5
+    - left_arm_joint6
+    - left_arm_joint7
+    - left_arm_gripper
+    - right_arm_joint1
+    - right_arm_joint2
+    - right_arm_joint3
+    - right_arm_joint4
+    - right_arm_joint5
+    - right_arm_joint6
+    - right_arm_joint7
+    - right_arm_gripper
+    - chassis_angular_vel_z
+  semantics: galbot-g1-16q-1chassis-wz-abs-v1
+
+log_level: INFO

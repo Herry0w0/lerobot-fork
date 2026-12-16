@@ -40,6 +40,8 @@ class ModelConfig:
     trust_remote_code: bool = False
     # TF32 in float32 matmuls and cuDNN convolutions on Ampere and newer GPUs.
     tf32: bool | None = True
+    # Optional inference-time torch.compile override; None preserves the checkpoint setting.
+    compile_model: bool | None = None
 
 
 @dataclass

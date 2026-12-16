@@ -153,6 +153,19 @@ class PolicyRunner:
                 self._relative_step.action_names = list(action_names)
             elif self._relative_step.exclude_joints:
                 raise ValueError("Relative joint exclusions require ordered canonical action names.")
+            state_feature = next(
+                (feature for feature in self.capabilities.features if feature.name == OBS_STATE), None
+            )
+            if state_feature is not None and state_feature.names:
+                if (
+                    self._relative_step.state_names
+                    and tuple(self._relative_step.state_names) != state_feature.names
+                ):
+                    raise ValueError(
+                        "Relative-action processor state names differ from the canonical state order."
+                    )
+                if self._relative_step.state_names is None:
+                    self._relative_step.state_names = list(state_feature.names)
         self.language_processors = language_processors
         if self.capabilities.language and language_processors is None:
             # Copy the PAIR at once: AbsoluteActions must still point to its own
@@ -194,6 +207,9 @@ class PolicyRunner:
         if checkpoint_names and tuple(checkpoint_names) != action.names:
             raise ValueError("Canonical action component order differs from checkpoint action_feature_names.")
         state = next((feature for feature in self.capabilities.features if feature.name == OBS_STATE), None)
+        checkpoint_state_names = getattr(self.policy.config, "state_feature_names", None)
+        if checkpoint_state_names and (state is None or tuple(checkpoint_state_names) != state.names):
+            raise ValueError("Canonical state component order differs from checkpoint state_feature_names.")
         if (
             state is not None
             and state.names
