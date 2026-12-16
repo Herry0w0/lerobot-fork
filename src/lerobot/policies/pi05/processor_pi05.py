@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
@@ -28,12 +29,14 @@ from lerobot.configs import PipelineFeatureType, PolicyFeature
 from lerobot.lerobot_types import EnvTransition, TransitionKey
 from lerobot.processor import (
     AbsoluteActionsProcessorStep,
+    NormalizerProcessorStep,
     PolicyAction,
     PolicyProcessorPipeline,
     ProcessorStep,
     ProcessorStepRegistry,
     RelativeActionsProcessorStep,
     TokenizerProcessorStep,
+    UnnormalizerProcessorStep,
     load_pretrained_policy_processors,
     make_default_policy_processor_steps,
     make_policy_processor_pipelines,
@@ -43,12 +46,15 @@ from lerobot.utils.constants import OBS_STATE
 from .configuration_pi05 import PI05Config
 
 
-def set_processor_training(pipeline: Any, mode: bool = True) -> None:
+def set_processor_training(pipeline: Any, mode: bool = True, *, seed: int | None = None) -> None:
     """Toggle training-only behavior on processor steps that support ``set_training``."""
     for step in getattr(pipeline, "steps", ()):
         setter = getattr(step, "set_training", None)
         if callable(setter):
-            setter(mode)
+            if seed is not None and "seed" in inspect.signature(setter).parameters:
+                setter(mode, seed=seed)
+            else:
+                setter(mode)
 
 
 @contextmanager
@@ -96,9 +102,10 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
     state_joint_dropout_prob: float = 0.0
     state_dropout_preserve_from_dim: int | None = None
     state_joint_noise_std: float = 0.0
-    # Runtime-only training switch: never serialized, defaults to False on deserialization
-    # so eval and real-robot inference remain deterministic.
+    # Runtime-only training switch & optional rank-isolated RNG: never serialized,
+    # defaults to False on deserialization so eval and real-robot inference remain deterministic.
     _training: bool = field(default=False, init=False, repr=False)
+    _rng: np.random.Generator | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.state_dropout_prob <= 1.0:
@@ -128,8 +135,10 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
     def training(self) -> bool:
         return self._training
 
-    def set_training(self, mode: bool = True) -> None:
+    def set_training(self, mode: bool = True, *, seed: int | None = None) -> None:
         self._training = bool(mode)
+        if seed is not None:
+            self._rng = np.random.default_rng(int(seed))
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         transition = transition.copy()
@@ -155,7 +164,11 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
         # 0 = keep full State:, 1 = full dropout (omit State:), 2 = drop joints & emit Force:
         drop_modes = [0] * len(tasks)
         if apply_dropout:
-            draws = np.random.random(len(tasks))
+            draws = (
+                self._rng.random(len(tasks))
+                if self._rng is not None
+                else np.random.random(len(tasks))
+            )
             for i, u in enumerate(draws):
                 if u < self.state_dropout_prob:
                     drop_modes[i] = 1
@@ -165,11 +178,16 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
         discretized_states = None
         if self.include_state_in_prompt:
             # State should already be normalized to [-1, 1] by the NormalizerProcessorStep that runs before this step.
-            # Clip to [-1, 1] and [0, 255] so heavy wrist F/T spikes exceeding q01/q99 never emit out-of-vocab `-1` tokens.
+            # Guard against NaN/Inf and clip to [-1, 1] / [0, 255] so heavy wrist F/T spikes exceeding q01/q99
+            # never emit out-of-vocab `-1` tokens or silently saturate NaN to bin 255.
             prompt_state = state[:, -1] if state.ndim == 3 else state
             if prompt_state.ndim == 1:
                 prompt_state = prompt_state.unsqueeze(0)
             state_np: np.ndarray = prompt_state.detach().float().cpu().numpy().copy()
+            if not np.all(np.isfinite(state_np)):
+                raise ValueError(
+                    "observation.state contains non-finite (NaN/Inf) values before Pi0.5 state discretization."
+                )
             if is_train and self.state_joint_noise_std > 0.0:
                 noise_end = (
                     min(self.state_dropout_preserve_from_dim, state_np.shape[1])
@@ -179,9 +197,12 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
                 if noise_end > 0:
                     for i, mode in enumerate(drop_modes):
                         if mode == 0 and i < state_np.shape[0]:
-                            state_np[i, :noise_end] += np.random.normal(
-                                0.0, self.state_joint_noise_std, size=noise_end
+                            noise = (
+                                self._rng.normal(0.0, self.state_joint_noise_std, size=noise_end)
+                                if self._rng is not None
+                                else np.random.normal(0.0, self.state_joint_noise_std, size=noise_end)
                             )
+                            state_np[i, :noise_end] += noise
             state_np = np.clip(state_np, -1.0, 1.0)
             discretized_states = np.asarray(np.digitize(state_np, bins=np.linspace(-1, 1, 256 + 1)[:-1])) - 1
             discretized_states = np.clip(discretized_states, 0, 255)
@@ -266,6 +287,7 @@ def make_pi05_pre_post_processors(
         exclude_joints=_with_chassis_excluded(getattr(config, "relative_exclude_joints", []), config),
         action_names=getattr(config, "action_feature_names", None),
         state_names=getattr(config, "state_feature_names", None),
+        state_anchor_index=-1 if config.use_proprioceptive_memory else 0,
     )
 
     steps = make_default_policy_processor_steps(config, dataset_stats)
@@ -304,6 +326,13 @@ def make_pi05_pre_post_processors(
     return make_policy_processor_pipelines(input_steps=input_steps, output_steps=output_steps)
 
 
+def _step_index_or_default(steps: list[ProcessorStep], step_type: type[ProcessorStep], default: int) -> int:
+    for index, step in enumerate(steps):
+        if isinstance(step, step_type):
+            return index
+    return default
+
+
 def make_pi05_pre_post_processors_from_pretrained(
     config: PI05Config,
     pretrained_path: str | Path,
@@ -319,7 +348,14 @@ def make_pi05_pre_post_processors_from_pretrained(
     PolicyProcessorPipeline[dict[str, Any], dict[str, Any]],
     PolicyProcessorPipeline[PolicyAction, PolicyAction],
 ]:
-    """Load pretrained PI0.5 processors (e.g. pi05_base) and align them with the active PI05Config."""
+    """Load pretrained PI0.5 processors (e.g. stock or customized pi05_base) and align with PI05Config.
+
+    Stock ``lerobot/pi05_base`` checkpoints do not include ``relative_actions_processor`` or
+    ``absolute_actions_processor`` in their serialized JSON pipelines. Like FastWAM, overrides for
+    those steps are held back during loading and either applied in-place (if present) or inserted
+    at the canonical OpenPI positions (before ``NormalizerProcessorStep`` / after
+    ``UnnormalizerProcessorStep``) when ``use_relative_actions`` is enabled.
+    """
     del dataset_meta  # Features and stats arrive via `config` and `dataset_stats`.
 
     pre_overrides = deepcopy(preprocessor_overrides) if preprocessor_overrides is not None else {}
@@ -338,9 +374,30 @@ def make_pi05_pre_post_processors_from_pretrained(
     pre_overrides["pi05_prepare_state_tokenizer_processor_step"] = state_step_ov
 
     explicit_tokenizer_override = "tokenizer_processor" in pre_overrides
+    has_bundled_tokenizer = Path(str(pretrained_path)).is_dir() and (
+        Path(str(pretrained_path)) / "tokenizer"
+    ).is_dir()
+    # Forward explicit non-default config.text_tokenizer_name (e.g. local offline mirror) before
+    # TokenizerProcessorStep.__post_init__ runs so gated Hub defaults don't fail offline, while
+    # preserving self-contained checkpoint-bundled `tokenizer/` artifacts when present.
+    if (
+        not explicit_tokenizer_override
+        and not has_bundled_tokenizer
+        and getattr(config, "text_tokenizer_name", None)
+        and config.text_tokenizer_name != PI05Config.text_tokenizer_name
+    ):
+        pre_overrides["tokenizer_processor"] = {
+            "tokenizer_name": config.text_tokenizer_name,
+            "max_length": config.tokenizer_max_length,
+        }
 
-    if config.use_relative_actions or "relative_actions_processor" in pre_overrides:
-        rel_ov = dict(pre_overrides.get("relative_actions_processor", {}))
+    # Hold back relative/absolute overrides so stock pi05_base JSONs without these steps don't KeyError.
+    raw_rel_ov = pre_overrides.pop("relative_actions_processor", None)
+    raw_abs_ov = post_overrides.pop("absolute_actions_processor", None)
+
+    rel_ov: dict[str, Any] | None = None
+    if config.use_relative_actions or raw_rel_ov is not None:
+        rel_ov = dict(raw_rel_ov or {})
         rel_ov.setdefault("enabled", config.use_relative_actions)
         rel_ov["exclude_joints"] = _with_chassis_excluded(
             rel_ov.get("exclude_joints", getattr(config, "relative_exclude_joints", [])),
@@ -350,12 +407,13 @@ def make_pi05_pre_post_processors_from_pretrained(
             rel_ov.setdefault("action_names", list(config.action_feature_names))
         if getattr(config, "state_feature_names", None) is not None:
             rel_ov.setdefault("state_names", list(config.state_feature_names))
-        pre_overrides["relative_actions_processor"] = rel_ov
+        if config.use_proprioceptive_memory:
+            rel_ov.setdefault("state_anchor_index", -1)
 
-    if config.use_relative_actions or "absolute_actions_processor" in post_overrides:
-        abs_ov = dict(post_overrides.get("absolute_actions_processor", {}))
+    abs_ov: dict[str, Any] | None = None
+    if config.use_relative_actions or raw_abs_ov is not None:
+        abs_ov = dict(raw_abs_ov or {})
         abs_ov.setdefault("enabled", config.use_relative_actions)
-        post_overrides["absolute_actions_processor"] = abs_ov
 
     if dataset_stats is not None:
         norm_ov = dict(pre_overrides.get("normalizer_processor", {}))
@@ -384,6 +442,50 @@ def make_pi05_pre_post_processors_from_pretrained(
         postprocessor_config_filename=postprocessor_config_filename,
         trust_remote_code=config.trust_remote_code,
     )
+
+    relative_step = next(
+        (step for step in preprocessor.steps if isinstance(step, RelativeActionsProcessorStep)), None
+    )
+    absolute_step = next(
+        (step for step in postprocessor.steps if isinstance(step, AbsoluteActionsProcessorStep)), None
+    )
+    want_relative = bool(rel_ov and rel_ov.get("enabled", False)) or bool(
+        abs_ov and abs_ov.get("enabled", False)
+    )
+
+    if relative_step is None and want_relative:
+        relative_step = RelativeActionsProcessorStep(
+            enabled=bool((rel_ov or {}).get("enabled", config.use_relative_actions)),
+            exclude_joints=list((rel_ov or {}).get("exclude_joints", [])),
+            action_names=(rel_ov or {}).get("action_names"),
+            state_names=(rel_ov or {}).get("state_names"),
+            state_anchor_index=int(
+                (rel_ov or {}).get("state_anchor_index", -1 if config.use_proprioceptive_memory else 0)
+            ),
+        )
+        pre_steps = list(preprocessor.steps)
+        insert_at = _step_index_or_default(pre_steps, NormalizerProcessorStep, 0)
+        pre_steps.insert(insert_at, relative_step)
+        preprocessor.steps = pre_steps
+    elif relative_step is not None and rel_ov is not None:
+        for key, value in rel_ov.items():
+            setattr(relative_step, key, value)
+
+    if absolute_step is None and want_relative:
+        absolute_step = AbsoluteActionsProcessorStep(
+            enabled=bool((abs_ov or {}).get("enabled", config.use_relative_actions)),
+            relative_step=relative_step,
+        )
+        post_steps = list(postprocessor.steps)
+        unnorm_idx = _step_index_or_default(post_steps, UnnormalizerProcessorStep, -1)
+        post_steps.insert(unnorm_idx + 1, absolute_step)
+        postprocessor.steps = post_steps
+    elif absolute_step is not None:
+        if abs_ov is not None:
+            for key, value in abs_ov.items():
+                setattr(absolute_step, key, value)
+        if absolute_step.relative_step is None and relative_step is not None:
+            absolute_step.relative_step = relative_step
 
     if not explicit_tokenizer_override:
         for step in preprocessor.steps:

@@ -1353,13 +1353,15 @@ class PI05Policy(PreTrainedPolicy):
                 # Some checkpoints might have this, but current model expects different structure
                 logging.warning(f"Vision embedding key might need handling: {key}")
 
+            embed_key = (
+                "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+            )
+            embed_key_short = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
             if (
                 key == "model.paligemma_with_expert.paligemma.lm_head.weight"
                 or key == "paligemma_with_expert.paligemma.lm_head.weight"
-            ):
-                fixed_state_dict[
-                    "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
-                ] = value.clone()
+            ) and embed_key not in state_dict and embed_key_short not in state_dict:
+                fixed_state_dict[embed_key] = value.clone()
 
             fixed_state_dict[new_key] = value
 
@@ -1508,7 +1510,15 @@ class PI05Policy(PreTrainedPolicy):
             wrist_indices = _resolve_wrist_camera_indices(self.config, present_img_keys)
             if wrist_indices:
                 bsize = images[0].shape[0]
-                drop_wrist = torch.rand(bsize, device=device) < wrist_drop_prob
+                gen: torch.Generator | None = None
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    gen = getattr(self, "_wrist_dropout_generator", None)
+                    if gen is None or gen.device != device:
+                        rank = torch.distributed.get_rank()
+                        gen = torch.Generator(device=device)
+                        gen.manual_seed((torch.initial_seed() + rank * 9973) & ((1 << 63) - 1))
+                        self._wrist_dropout_generator = gen
+                drop_wrist = torch.rand(bsize, device=device, generator=gen) < wrist_drop_prob
                 if drop_wrist.any():
                     for idx in wrist_indices:
                         cam_img = images[idx]
@@ -1716,6 +1726,17 @@ class PI05Policy(PreTrainedPolicy):
             if not math.isclose(chassis_w, 1.0, rel_tol=0.0, abs_tol=1e-9):
                 dim_weights = torch.ones(original_action_dim, device=losses.device, dtype=losses.dtype)
                 dim_weights[chassis_dims] = chassis_w
+        elif not math.isclose(chassis_w, 1.0, rel_tol=0.0, abs_tol=1e-9) and not getattr(
+            self, "_warned_missing_chassis_dim", False
+        ):
+            self._warned_missing_chassis_dim = True
+            logging.warning(
+                "chassis_loss_weight=%s was configured, but no chassis action dim could be resolved "
+                "(action_feature_names=%r, chassis_action_dim=%r); falling back to unweighted loss.",
+                chassis_w,
+                getattr(self.config, "action_feature_names", None),
+                getattr(self.config, "chassis_action_dim", None),
+            )
 
         if reduction == "none":
             per_sample_loss = _reduce_training_rtc_loss(

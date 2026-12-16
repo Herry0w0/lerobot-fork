@@ -29,6 +29,7 @@ torchrun --nproc-per-node=8 $(which lerobot-train) \
 """
 
 import dataclasses
+import inspect
 import logging
 import sys
 import time
@@ -40,12 +41,14 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from accelerate import Accelerator
 
+import numpy as np
 import torch
 from termcolor import colored
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 from tqdm import tqdm
 
+from lerobot.common.physical_eval import append_physical_eval_record, run_physical_action_eval
 from lerobot.common.trackio_utils import make_trackio_logger
 from lerobot.common.train_utils import (
     get_step_checkpoint_dir,
@@ -154,12 +157,19 @@ def _make_image_augmentation(
     )
 
 
-def _set_processor_training(pipeline: Any, mode: bool) -> None:
-    """Toggle training-only behavior on processor steps that implement ``set_training``."""
+def _set_processor_training(pipeline: Any, mode: bool, *, seed: int | None = None) -> None:
+    """Toggle training-only behavior on processor steps that implement ``set_training``.
+
+    When ``seed`` is provided and a step's ``set_training`` accepts ``seed``, it is forwarded so
+    multi-GPU DDP ranks get independent stochastic augmentation streams.
+    """
     for step in getattr(pipeline, "steps", ()):
         setter = getattr(step, "set_training", None)
         if callable(setter):
-            setter(mode)
+            if seed is not None and "seed" in inspect.signature(setter).parameters:
+                setter(mode, seed=seed)
+            else:
+                setter(mode)
 
 
 @contextmanager
@@ -178,6 +188,71 @@ def _processor_eval_mode(pipeline: Any) -> Iterator[None]:
     finally:
         for step, prev in prev_states:
             step.set_training(prev)
+
+
+def _select_stratified_eval_indices(
+    task_arr: np.ndarray,
+    episode_arr: np.ndarray | None,
+    max_eval_samples: int,
+) -> list[int]:
+    """Select up to ``max_eval_samples`` indices evenly strided across tasks and episodes."""
+    unique_tasks = sorted(set(task_arr.tolist()))
+    if not unique_tasks or max_eval_samples <= 0:
+        return []
+
+    base_per_task, rem_tasks = divmod(max_eval_samples, len(unique_tasks))
+    selected: list[int] = []
+    for task_i, t in enumerate(unique_tasks):
+        task_quota = base_per_task + (1 if task_i < rem_tasks else 0)
+        if task_quota <= 0:
+            task_quota = 1
+        task_frames = (task_arr == t).nonzero()[0]
+        if len(task_frames) <= task_quota:
+            selected.extend(task_frames.tolist())
+            continue
+
+        if episode_arr is None:
+            pos = np.linspace(0, len(task_frames) - 1, task_quota, dtype=np.int64)
+            selected.extend(task_frames[pos].tolist())
+            continue
+
+        ep_ids = episode_arr[task_frames]
+        unique_eps = sorted(set(ep_ids.tolist()))
+        ep_groups = [task_frames[ep_ids == ep] for ep in unique_eps]
+        total_len = sum(len(g) for g in ep_groups)
+
+        # Allocate proportional quotas across episodes (guaranteeing >= 1 per episode when possible)
+        if task_quota >= len(ep_groups):
+            quotas = [1] * len(ep_groups)
+            remaining = task_quota - len(ep_groups)
+            if remaining > 0:
+                raw_extra = [remaining * (len(g) / total_len) for g in ep_groups]
+                floors = [min(len(g) - 1, int(x)) for g, x in zip(ep_groups, raw_extra, strict=True)]
+                for i, f in enumerate(floors):
+                    quotas[i] += f
+                leftover = task_quota - sum(quotas)
+                frac_order = sorted(
+                    range(len(ep_groups)),
+                    key=lambda i: (raw_extra[i] - int(raw_extra[i]), len(ep_groups[i])),
+                    reverse=True,
+                )
+                for i in frac_order:
+                    if leftover <= 0:
+                        break
+                    if quotas[i] < len(ep_groups[i]):
+                        quotas[i] += 1
+                        leftover -= 1
+            for grp, q in zip(ep_groups, quotas, strict=True):
+                if len(grp) <= q:
+                    selected.extend(grp.tolist())
+                else:
+                    pos = np.linspace(0, len(grp) - 1, q, dtype=np.int64)
+                    selected.extend(grp[pos].tolist())
+        else:
+            pos = np.linspace(0, len(task_frames) - 1, task_quota, dtype=np.int64)
+            selected.extend(task_frames[pos].tolist())
+
+    return sorted(selected)
 
 
 def _preprocess_dataset_batch(
@@ -516,30 +591,39 @@ def make_dataloaders(
             )
             eval_ds = torch.utils.data.Subset(eval_dataset, valid_frames)
         if cfg.max_eval_samples > 0 and hasattr(eval_dataset, "hf_dataset"):
-            task_arr = eval_dataset.hf_dataset.data.column("task_index").to_numpy()
+            table = eval_dataset.hf_dataset.data
+            task_arr = table.column("task_index").to_numpy()
+            ep_arr = (
+                table.column("episode_index").to_numpy()
+                if "episode_index" in table.column_names
+                else None
+            )
             if valid_frames is not None:
                 task_arr = task_arr[valid_frames]
-            unique_tasks = sorted(set(task_arr.tolist()))
-            per_task = max(1, cfg.max_eval_samples // len(unique_tasks))
-            selected: list[int] = []
-            for t in unique_tasks:
-                frames = (task_arr == t).nonzero()[0][:per_task]
-                selected.extend(frames.tolist())
+                if ep_arr is not None:
+                    ep_arr = ep_arr[valid_frames]
+            selected = _select_stratified_eval_indices(task_arr, ep_arr, cfg.max_eval_samples)
             eval_ds = torch.utils.data.Subset(eval_ds, selected)
 
         eval_collate_fn = lerobot_collate_fn if dataset.meta.has_language_columns else None
+        # When official eval_steps is disabled and eval_dataloader only serves infrequent
+        # offline physical-eval passes, avoid holding a large persistent pool of idle workers.
+        eval_num_workers = cfg.num_workers if cfg.eval_steps > 0 else min(cfg.num_workers, 2)
+        eval_persistent_workers = cfg.persistent_workers and eval_num_workers > 0 and cfg.eval_steps > 0
         eval_dataloader = torch.utils.data.DataLoader(
             eval_ds,
             batch_size=cfg.batch_size,
             shuffle=False,
-            num_workers=cfg.num_workers,
+            num_workers=eval_num_workers,
             generator=torch.Generator().manual_seed(cfg.seed) if cfg.seed is not None else None,
             pin_memory=device_type == "cuda",
             drop_last=False,
             collate_fn=eval_collate_fn,
-            prefetch_factor=cfg.prefetch_factor if cfg.num_workers > 0 else None,
-            persistent_workers=cfg.persistent_workers and cfg.num_workers > 0,
-            multiprocessing_context=cfg.dataloader_multiprocessing_context if cfg.num_workers > 0 else None,
+            prefetch_factor=cfg.prefetch_factor if eval_num_workers > 0 else None,
+            persistent_workers=eval_persistent_workers,
+            multiprocessing_context=(
+                cfg.dataloader_multiprocessing_context if eval_num_workers > 0 else None
+            ),
         )
     return dataloader, eval_dataloader
 
@@ -823,7 +907,8 @@ def train(cfg: TrainPipelineConfig) -> None:
 
     dl_iter = cycle(dataloader)
     policy.train()
-    _set_processor_training(preprocessor, True)
+    proc_seed = (cfg.seed if cfg.seed is not None else 0) + 10_007 * accelerator.process_index
+    _set_processor_training(preprocessor, True, seed=proc_seed)
 
     train_metrics = {
         # Per-rank loss reflects only one shard of the global batch; mean recovers the loss the
@@ -907,6 +992,9 @@ def train(cfg: TrainPipelineConfig) -> None:
         is_saving_step = should_save_checkpoint(step, cfg.save_freq, cfg.steps)
         is_env_eval_step = cfg.env_eval_freq > 0 and step % cfg.env_eval_freq == 0
         is_eval_step = cfg.eval_steps > 0 and step % cfg.eval_steps == 0
+        is_offline_physical_eval_step = cfg.offline_physical_eval_freq > 0 and (
+            step % cfg.offline_physical_eval_freq == 0 or step == cfg.steps
+        )
 
         if is_log_step:
             # Collective reduce must run on every rank, before the main-process gate below.
@@ -951,6 +1039,43 @@ def train(cfg: TrainPipelineConfig) -> None:
                 logging.info(f"step {step}: eval_loss={eval_loss:.4f}")
                 if trackio_logger:
                     trackio_logger.log_dict({"eval_loss": eval_loss}, step=step, mode="eval")
+
+        if is_offline_physical_eval_step and eval_dataloader is not None:
+            eval_policy_model = accelerator.unwrap_model(policy)
+            state_feat = dataset.meta.features.get("observation.state") or {}
+            action_feat = dataset.meta.features.get("action") or {}
+            raw_state_names = state_feat.get("names")
+            raw_action_names = getattr(eval_policy_model.config, "action_feature_names", None) or (
+                action_feat.get("names")
+            )
+            state_names_list = list(raw_state_names) if isinstance(raw_state_names, (list, tuple)) else None
+            action_names_list = list(raw_action_names) if isinstance(raw_action_names, (list, tuple)) else None
+            with (
+                _processor_eval_mode(preprocessor),
+                ema.average_parameters(eval_policy_model) if ema is not None else nullcontext(),
+            ):
+                phys_metrics = run_physical_action_eval(
+                    policy=eval_policy_model,
+                    eval_dataloader=eval_dataloader,
+                    preprocessor=preprocessor,
+                    postprocessor=postprocessor,
+                    preprocess_batch_fn=lambda b: _preprocess_dataset_batch(
+                        b, dataset.meta.camera_keys, cfg.rename_map, preprocessor
+                    ),
+                    accelerator=accelerator,
+                    action_names=action_names_list,
+                    state_names=state_names_list,
+                    fps=float(dataset.meta.fps),
+                    seed=cfg.seed if cfg.seed is not None else 0,
+                )
+            policy.train()
+            if is_main_process() and phys_metrics:
+                ema_tag = " [EMA]" if ema is not None else ""
+                summary = " ".join(f"{k}={v:.4f}" for k, v in sorted(phys_metrics.items()))
+                logging.info(f"step {step}: physical_eval{ema_tag} {summary}")
+                append_physical_eval_record(cfg.output_dir, step, phys_metrics, used_ema=ema is not None)
+                if trackio_logger:
+                    trackio_logger.log_dict(phys_metrics, step=step, mode="eval")
 
         if cfg.save_checkpoint and is_saving_step:
             # Collective: every rank participates (gathers / DCP shard writes); rank-0-only file

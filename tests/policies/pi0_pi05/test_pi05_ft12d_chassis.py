@@ -379,3 +379,276 @@ def test_vlm_lr_multiplier_splits_param_groups():
     lrs = sorted(g["lr"] for g in groups)
     assert lrs[0] == pytest.approx(1e-5)
     assert lrs[1] == pytest.approx(5e-5)
+
+
+def test_stock_pi05_base_without_relative_steps_auto_injects_and_roundtrips(tmp_path: Path):
+    """Stock HF lerobot/pi05_base JSONs omit relative/absolute steps; loading with overrides must not KeyError."""
+    stats_32 = {
+        OBS_STATE: {"q01": torch.full((32,), -1.0), "q99": torch.full((32,), 1.0)},
+        ACTION: {"q01": torch.full((32,), -1.0), "q99": torch.full((32,), 1.0)},
+    }
+    feats_32_in = {OBS_STATE: PolicyFeature(type=FeatureType.STATE, shape=(32,))}
+    feats_32_out = {ACTION: PolicyFeature(type=FeatureType.ACTION, shape=(32,))}
+    norm_map = {FeatureType.STATE: NormalizationMode.QUANTILES, FeatureType.ACTION: NormalizationMode.QUANTILES}
+
+    # Intentionally omit RelativeActionsProcessorStep and AbsoluteActionsProcessorStep
+    pre_stock = PolicyProcessorPipeline(
+        steps=[
+            NormalizerProcessorStep(features={**feats_32_in, **feats_32_out}, norm_map=norm_map, stats=stats_32),
+            Pi05PrepareStateTokenizerProcessorStep(max_state_dim=32),
+            DeviceProcessorStep(device="cpu"),
+        ],
+        name="policy_preprocessor",
+    )
+    post_stock = PolicyProcessorPipeline(
+        steps=[
+            UnnormalizerProcessorStep(features=feats_32_out, norm_map=norm_map, stats=stats_32),
+            DeviceProcessorStep(device="cpu"),
+        ],
+        name="policy_postprocessor",
+    )
+    pre_stock.save_pretrained(tmp_path, config_filename="policy_preprocessor.json")
+    post_stock.save_pretrained(tmp_path, config_filename="policy_postprocessor.json")
+
+    cfg = _make_28s_17a_config()
+    stats_28_17 = {
+        OBS_STATE: {"q01": torch.full((28,), -2.0), "q99": torch.full((28,), 2.0)},
+        ACTION: {"q01": torch.full((17,), -1.0), "q99": torch.full((17,), 1.0)},
+    }
+    pre, post = make_pi05_pre_post_processors_from_pretrained(
+        config=cfg,
+        pretrained_path=tmp_path,
+        dataset_stats=stats_28_17,
+        preprocessor_overrides={
+            "relative_actions_processor": {
+                "enabled": True,
+                "exclude_joints": ["gripper"],  # chassis still auto-appended
+                "action_names": list(ACTION_NAMES_17),
+                "state_names": list(STATE_NAMES_28),
+            }
+        },
+        postprocessor_overrides={"absolute_actions_processor": {"enabled": True}},
+    )
+
+    step_types_pre = [type(s) for s in pre.steps]
+    step_types_post = [type(s) for s in post.steps]
+    assert step_types_pre.index(RelativeActionsProcessorStep) < step_types_pre.index(NormalizerProcessorStep)
+    assert step_types_post.index(AbsoluteActionsProcessorStep) > step_types_post.index(UnnormalizerProcessorStep)
+
+    rel_step = next(s for s in pre.steps if isinstance(s, RelativeActionsProcessorStep))
+    abs_step = next(s for s in post.steps if isinstance(s, AbsoluteActionsProcessorStep))
+    assert abs_step.relative_step is rel_step
+    assert "chassis" in rel_step.exclude_joints
+
+    # End-to-end roundtrip through pre -> post recovers exact absolute 17D action
+    state = torch.linspace(-0.5, 0.5, 28, dtype=torch.float32).unsqueeze(0)
+    action = torch.linspace(-0.3, 0.3, 17, dtype=torch.float32).view(1, 1, 17).expand(1, 4, 17).clone()
+    out_pre = pre({OBS_STATE: state, ACTION: action, "task": "pick up parcel"})
+    out_post = post(out_pre[ACTION])
+    torch.testing.assert_close(out_post, action, atol=1e-5, rtol=1e-5)
+
+
+def test_state_tokenizer_rejects_non_finite_and_supports_rank_seeded_rng():
+    step = Pi05PrepareStateTokenizerProcessorStep(
+        max_state_dim=32,
+        state_dropout_prob=0.3,
+        state_joint_dropout_prob=0.3,
+        state_dropout_preserve_from_dim=16,
+        state_joint_noise_std=0.05,
+    )
+    bad_state = torch.zeros((1, 28), dtype=torch.float32)
+    bad_state[0, 16] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        step(
+            {
+                TransitionKey.OBSERVATION: {OBS_STATE: bad_state},
+                TransitionKey.COMPLEMENTARY_DATA: {"task": ["task"]},
+            }
+        )
+
+    good_state = torch.zeros((8, 28), dtype=torch.float32)
+    trans = {
+        TransitionKey.OBSERVATION: {OBS_STATE: good_state},
+        TransitionKey.COMPLEMENTARY_DATA: {"task": ["task"] * 8},
+    }
+    step.set_training(True, seed=1000)
+    out_r0_a = step(trans)[TransitionKey.COMPLEMENTARY_DATA]["task"]
+    step.set_training(True, seed=1000)
+    out_r0_b = step(trans)[TransitionKey.COMPLEMENTARY_DATA]["task"]
+    step.set_training(True, seed=11007)
+    out_r1 = step(trans)[TransitionKey.COMPLEMENTARY_DATA]["task"]
+
+    assert out_r0_a == out_r0_b
+    assert out_r0_a != out_r1
+
+
+def test_relative_action_processor_3d_state_anchor_index_minus_one():
+    """History-ordered 3D state (Pi0.5 MEM) must anchor on index -1 when state_anchor_index=-1."""
+    rel_step = RelativeActionsProcessorStep(
+        enabled=True,
+        exclude_joints=["gripper", "chassis"],
+        action_names=list(ACTION_NAMES_17),
+        state_names=list(STATE_NAMES_28),
+        state_anchor_index=-1,
+    )
+    abs_step = AbsoluteActionsProcessorStep(enabled=True, relative_step=rel_step)
+
+    state_hist = torch.zeros((2, 4, 28), dtype=torch.float32)
+    state_hist[:, 0, :7] = 10.0  # stale t-3 frame
+    state_hist[:, -1, :7] = 1.0  # current t=0 frame
+    action = torch.zeros((2, 5, 17), dtype=torch.float32)
+    action[:, :, :7] = 1.25
+    action[:, :, 16] = 0.4
+
+    out_rel = rel_step({TransitionKey.OBSERVATION: {OBS_STATE: state_hist}, TransitionKey.ACTION: action})
+    torch.testing.assert_close(out_rel[TransitionKey.ACTION][:, :, :7], torch.full((2, 5, 7), 0.25))
+    torch.testing.assert_close(out_rel[TransitionKey.ACTION][:, :, 16], torch.full((2, 5), 0.4))
+    assert rel_step.get_config()["state_anchor_index"] == -1
+
+    out_abs = abs_step({TransitionKey.ACTION: out_rel[TransitionKey.ACTION]})
+    torch.testing.assert_close(out_abs[TransitionKey.ACTION], action)
+
+
+def test_fix_pytorch_state_dict_keys_preserves_existing_embed_tokens():
+    embed_key_full = "model.paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+    embed_key_short = "paligemma_with_expert.paligemma.model.language_model.embed_tokens.weight"
+    lm_key = "paligemma_with_expert.paligemma.lm_head.weight"
+    embed_w = torch.full((4, 4), 7.0)
+    lm_w = torch.full((4, 4), 2.0)
+
+    # Case 1: both keys present, lm_head comes AFTER embed_tokens -> must NOT overwrite embed_tokens
+    sd_both = {embed_key_full: embed_w.clone(), lm_key: lm_w.clone()}
+    fixed_both = PI05Policy._fix_pytorch_state_dict_keys(SimpleNamespace(), sd_both, {})
+    torch.testing.assert_close(fixed_both[embed_key_full], embed_w)
+    torch.testing.assert_close(fixed_both[lm_key], lm_w)
+
+    sd_both_short = {embed_key_short: embed_w.clone(), lm_key: lm_w.clone()}
+    fixed_both_short = PI05Policy._fix_pytorch_state_dict_keys(SimpleNamespace(), sd_both_short, {})
+    torch.testing.assert_close(fixed_both_short[embed_key_short], embed_w)
+    assert embed_key_full not in fixed_both_short
+
+    # Case 2: only lm_head present -> populates embed_tokens from lm_head
+    sd_lm_only = {lm_key: lm_w.clone()}
+    fixed_lm = PI05Policy._fix_pytorch_state_dict_keys(SimpleNamespace(), sd_lm_only, {})
+    torch.testing.assert_close(fixed_lm[embed_key_full], lm_w)
+
+
+def test_pi05_forward_warns_when_chassis_weight_set_without_resolved_chassis_dim(caplog):
+    cfg = _make_28s_17a_config(chassis_loss_weight=3.0)
+    cfg.action_feature_names = None
+    cfg.chassis_action_dim = None
+    pol = _StubPolicy(cfg, torch.ones(17))
+    batch = {
+        "observation.images.base_0_rgb": torch.rand(1, 3, 224, 224),
+        OBS_STATE: torch.zeros(1, 28),
+        ACTION: torch.zeros(1, 10, 17),
+        OBS_LANGUAGE_TOKENS: torch.ones(1, 8, dtype=torch.long),
+        OBS_LANGUAGE_ATTENTION_MASK: torch.ones(1, 8, dtype=torch.bool),
+    }
+    with caplog.at_level("WARNING"):
+        pol.forward(batch)
+    assert any("chassis_loss_weight" in r.message for r in caplog.records)
+
+
+def test_physical_eval_17d_chassis_yaw_integral_and_per_task_breakdown(tmp_path: Path):
+    import json
+    import math
+
+    from lerobot.common.physical_eval import (
+        _resolve_action_groups,
+        append_physical_eval_record,
+        compute_physical_batch_sums,
+    )
+    from lerobot.configs.default import DatasetConfig
+    from lerobot.configs.train import TrainPipelineConfig
+    from lerobot.scripts.lerobot_train import _select_stratified_eval_indices
+
+    groups = _resolve_action_groups(17, ACTION_NAMES_17, STATE_NAMES_28)
+    assert groups["chassis_dims"] == [16]
+    assert 16 not in groups["arm_dims"]
+    assert 16 not in groups["manipulator_dims"]
+    assert groups["grippers"] == [7, 15]
+    assert len(groups["left_arm"]) == 7 and len(groups["right_arm"]) == 7
+
+    # Batch of 3 samples (one per task: task 0 rotating +0.5, task 1 rotating -0.4, task 2 static 0.0)
+    B, H, D = 3, 30, 17
+    target = torch.zeros((B, H, D), dtype=torch.float32)
+    pred = torch.zeros((B, H, D), dtype=torch.float32)
+    state = torch.zeros((B, 28), dtype=torch.float32)
+
+    # Arm error: left arm +0.1 rad, right arm +0.2 rad -> overall arm MAE = 0.15 rad
+    pred[:, :, 0:7] = 0.1
+    pred[:, :, 8:15] = 0.2
+    # Gripper error: 0.005 m = 5.0 mm
+    pred[:, :, 7] = 0.005
+    pred[:, :, 15] = 0.005
+    # Chassis angular velocity (rad/s) @ 30 Hz (H=30 -> 1.0 s chunk)
+    target[0, :, 16] = 0.5
+    pred[0, :, 16] = 0.6  # err=0.1 rad/s, same sign (+), yaw integral err = 0.1 rad = 5.729578 deg
+    target[1, :, 16] = -0.4
+    pred[1, :, 16] = 0.1  # err=0.5 rad/s, wrong sign, yaw integral err = 0.5 rad = 28.64789 deg
+    target[2, :, 16] = 0.0
+    pred[2, :, 16] = 0.02  # idle err=0.02 rad/s, yaw integral err = 0.02 rad = 1.145916 deg
+
+    task_indices = torch.tensor([0, 1, 2], dtype=torch.long)
+    sums = compute_physical_batch_sums(
+        pred,
+        target,
+        state,
+        action_is_pad=None,
+        action_names=ACTION_NAMES_17,
+        state_names=STATE_NAMES_28,
+        task_indices=task_indices,
+        fps=30.0,
+    )
+    metrics = {k: s / c for k, (s, c) in sums.items()}
+
+    assert metrics["phys/arm_left_mae_rad"] == pytest.approx(0.1, abs=1e-5)
+    assert metrics["phys/arm_right_mae_rad"] == pytest.approx(0.2, abs=1e-5)
+    assert metrics["phys/arm_mae_rad"] == pytest.approx(0.15, abs=1e-5)
+    assert metrics["phys/gripper_mae_mm"] == pytest.approx(5.0, abs=1e-4)
+    assert metrics["phys/chassis_active_mae_rad_s"] == pytest.approx(0.3, abs=1e-5)
+    assert metrics["phys/chassis_idle_mae_rad_s"] == pytest.approx(0.02, abs=1e-5)
+    assert metrics["phys/chassis_dir_acc"] == pytest.approx(0.5, abs=1e-5)
+    assert metrics["phys_t0/chassis_dir_acc"] == pytest.approx(1.0, abs=1e-5)
+    assert metrics["phys_t1/chassis_dir_acc"] == pytest.approx(0.0, abs=1e-5)
+    assert metrics["phys_t0/chassis_yaw_integral_err_deg"] == pytest.approx(0.1 * 180.0 / math.pi, abs=1e-4)
+    assert "phys_t2/chassis_active_mae_rad_s" not in metrics
+    assert metrics["phys_t2/chassis_idle_mae_rad_s"] == pytest.approx(0.02, abs=1e-5)
+
+    # JSONL record append
+    append_physical_eval_record(tmp_path, 3120, metrics, used_ema=True)
+    lines = (tmp_path / "physical_eval_metrics.jsonl").read_text().strip().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["step"] == 3120 and rec["used_ema"] is True
+    assert rec["metrics"]["phys/arm_mae_rad"] == pytest.approx(0.15, abs=1e-5)
+
+    # Stratified eval index selection across 3 tasks & 8 episodes -> exact 512 (171/171/170)
+    ep_lengths = [(0, 7, 425), (0, 24, 400), (0, 42, 493), (1, 57, 604), (1, 74, 548), (1, 92, 565), (2, 122, 367), (2, 150, 353)]
+    t_arr = np.concatenate([np.full(n, t, dtype=np.int64) for t, _, n in ep_lengths])
+    e_arr = np.concatenate([np.full(n, e, dtype=np.int64) for _, e, n in ep_lengths])
+    sel = _select_stratified_eval_indices(t_arr, e_arr, 512)
+    assert len(sel) == 512
+    assert int((t_arr[sel] == 0).sum()) == 171
+    assert int((t_arr[sel] == 1).sum()) == 171
+    assert int((t_arr[sel] == 2).sum()) == 170
+    assert set(e_arr[sel].tolist()) == {7, 24, 42, 57, 74, 92, 122, 150}
+
+    # Config validation: offline_physical_eval_freq > 0 requires eval_split > 0 or eval_episodes
+    cfg_bad = TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="local/dummy", eval_split=0.0, eval_episodes=None),
+        policy=_make_28s_17a_config(push_to_hub=False),
+        output_dir=tmp_path / "out_bad",
+        offline_physical_eval_freq=100,
+    )
+    with pytest.raises(ValueError, match="offline_physical_eval_freq"):
+        cfg_bad.validate()
+
+    cfg_ok = TrainPipelineConfig(
+        dataset=DatasetConfig(repo_id="local/dummy", eval_split=0.0, eval_episodes=[7, 24]),
+        policy=_make_28s_17a_config(push_to_hub=False),
+        output_dir=tmp_path / "out_ok",
+        offline_physical_eval_freq=100,
+    )
+    cfg_ok.validate()

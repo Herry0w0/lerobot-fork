@@ -1,0 +1,166 @@
+# Dual-GPU (2x RTX 6000D, GPU 4 & 5) 15-epoch training config for Galbot G1 3-task dataset:
+#   - 3 RGB cameras (`head_left`, `left_arm`, `right_arm`)
+#   - 28D observation.state: 16D dual-arm/gripper + 12D raw wrist 6D F/T (`wrist_effort`, no gravity taring)
+#   - 17D action: 16D dual-arm/gripper + 1D chassis yaw angular velocity (`chassis_angular_vel_z`, rad/s)
+#   - Chunk-relative arm actions (`use_relative_actions: true`, `relative_exclude_joints: [gripper, chassis]`)
+#     matching `mcap-processor/configs/galbot_g1_ft12d_chassis.yaml` (`chunk_size: 50`, `stats: rel`)
+#   - Weighted chassis flow-matching loss (`chassis_loss_weight: 3.0`) + per-group loss logging
+#     (`loss_arm`, `loss_gripper`, `loss_chassis`)
+#   - Standard training-time RTC (`rtc_training_max_delay: 15`, 500 ms @ 30 Hz)
+#   - Hierarchical 3-mode state dropout (`state_dropout_preserve_from_dim: 16`) preserving trailing 12D wrist F/T
+#   - Official eval_steps disabled (`eval_steps: 0`); uses physical-space EMA offline denoising evaluation
+#     (`offline_physical_eval_freq: 3120`) on 8 held-out episodes stratified across the 3 tasks (3 / 3 / 2)
+#
+# Launch:
+#   bash scripts/launch_pi05_galbot_g1_ft12d_chassis_2gpu.sh
+
+dataset:
+  repo_id: local/galbot_g1_ft12d_chassis_view_28s_17a
+  root: /mnt/data3/jiangxirui/datasets/views/galbot_g1_ft12d_chassis_view_28s_17a
+  streaming: false
+  use_imagenet_stats: true
+  eval_split: 0.0
+  # Stratified 8-episode held-out eval split (3 / 3 / 2 across 3 tasks; 3,755 frames = 5.36%):
+  #   Task 0 (right arm + rotate, eps 0..49, 50 eps):      [7, 24, 42]   (425 + 400 + 493 = 1,318 frames)
+  #   Task 1 (bimanual box + rotate, eps 50..99, 50 eps):  [57, 74, 92]  (604 + 548 + 565 = 1,717 frames)
+  #   Task 2 (left arm static, eps 100..160, 61 eps):      [122, 150]    (367 + 353 = 720 frames)
+  # Remaining train split: 153 episodes / 66,305 frames (94.64%).
+  eval_episodes: [7, 24, 42, 57, 74, 92, 122, 150]
+  image_transforms:
+    enable: true
+    backend: gpu
+    gpu_compile: true
+    gpu_chunk_size: 32
+    max_num_transforms: 3
+    random_order: true
+    tfs:
+      brightness:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          brightness: [0.8, 1.2]
+      contrast:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          contrast: [0.8, 1.2]
+      saturation:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          saturation: [0.6, 1.4]
+      hue:
+        weight: 1.0
+        type: ColorJitter
+        kwargs:
+          hue: [-0.04, 0.04]
+      sharpness:
+        weight: 1.0
+        type: SharpnessJitter
+        kwargs:
+          sharpness: [0.5, 1.5]
+      affine:
+        weight: 0.0
+        type: RandomAffine
+        kwargs:
+          degrees: [0.0, 0.0]
+
+rename_map:
+  observation.images.head_left: observation.images.base_0_rgb
+  observation.images.left_arm: observation.images.left_wrist_0_rgb
+  observation.images.right_arm: observation.images.right_wrist_0_rgb
+
+policy:
+  path: /mnt/data3/jiangxirui/models/pretrained/pi05_base
+  device: cuda
+  dtype: bfloat16
+  push_to_hub: false
+  gradient_checkpointing: true
+  vision_bf16_autocast_training: true
+  compile_model: false
+  # Verified worst-case PaliGemma prompt length across 3 tasks + 28D discretized state is 145 tokens -> 160 gives 0% truncation.
+  tokenizer_max_length: 160
+
+  # Action & relative-action contract (dataset meta/stats.json == stats_rel.json with chunk_size=50)
+  chunk_size: 50
+  n_action_steps: 50
+  use_relative_actions: true
+  relative_exclude_joints: [gripper, chassis]
+
+  # Boost 1D chassis rotation loss weight relative to 16D arms/grippers (logged separately as loss_chassis)
+  chassis_loss_weight: 3.0
+
+  # Standard training-time RTC (15 steps @ 30 Hz = 500 ms latency headroom)
+  rtc_training_max_delay: 15
+
+  # Anti-state-shortcut regularization preserving trailing 12D raw wrist F/T [16:28]
+  state_dropout_prob: 0.20
+  state_joint_dropout_prob: 0.25
+  state_dropout_preserve_from_dim: 16
+  state_joint_noise_std: 0.02
+
+  # Training-only mild wrist camera dropout
+  wrist_camera_dropout_prob: 0.10
+  wrist_camera_keys:
+    - observation.images.left_wrist_0_rgb
+    - observation.images.right_wrist_0_rgb
+
+  # Differential VLM/Expert LR scaled for Global BS=32 (Expert=4e-5 -> 4e-6, PaliGemma VLM/SigLIP=8e-6 -> 8e-7)
+  optimizer_lr: 4.0e-5
+  vlm_lr_multiplier: 0.2
+  optimizer_betas: [0.9, 0.95]
+  optimizer_eps: 1.0e-8
+  optimizer_weight_decay: 0.01
+  optimizer_grad_clip_norm: 1.0
+  optimizer_fused: true
+  scheduler_warmup_steps: 1000
+  scheduler_decay_steps: 31200
+  scheduler_decay_lr: 4.0e-6
+
+use_policy_training_preset: true
+
+ema:
+  type: constant
+  decay: 0.999
+
+parallelism:
+  dp_replicate: 2
+  dp_shard: 1
+
+accelerator:
+  mixed_precision: bf16
+  gradient_accumulation:
+    steps: 1
+  ddp:
+    find_unused_parameters: true
+    gradient_as_bucket_view: true
+
+# Global batch size = 16 * 2 GPUs * 1 grad_accum = 32 (~2,072 steps/epoch on 66,305 train frames -> 15.06 epochs at 31,200 steps).
+batch_size: 16
+steps: 31200
+num_workers: 6
+prefetch_factor: 4
+persistent_workers: true
+dataloader_multiprocessing_context: spawn
+seed: 1000
+tf32: true
+
+log_freq: 50
+# Official loss eval disabled; use EMA physical-space offline denoising eval every ~1.5 epochs (10 evals total).
+# max_eval_samples=512 -> stratified across 3 tasks (171/171/170) & 8 episodes = 2 GPUs x 16 BS x 16 exact batches.
+eval_steps: 0
+offline_physical_eval_freq: 3120
+max_eval_samples: 512
+env_eval_freq: 0
+save_checkpoint: true
+# Save every ~3 epochs (5 checkpoints x ~42 GB ~= 210 GB on /mnt/data3).
+save_freq: 6240
+
+output_dir: /mnt/data3/jiangxirui/train_outputs/pi05_galbot_g1_ft12d_chassis_28s_17a_2gpu
+job_name: pi05_galbot_g1_ft12d_chassis_28s_17a_2gpu
+
+trackio:
+  enable: true
+  project: galbot_g1_pi05_ft12d_chassis
+  disable_artifact: true
+  capture_console: true
