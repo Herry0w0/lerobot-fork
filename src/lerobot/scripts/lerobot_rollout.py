@@ -181,6 +181,7 @@ from lerobot.robots import (  # noqa: F401
     bi_so_follower,
     bi_yam_follower,
     earthrover_mini_plus,
+    galbot_one_golf,
     hope_jr,
     koch_follower,
     lekiwi,
