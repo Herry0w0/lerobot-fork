@@ -577,10 +577,21 @@ def test_chassis_dispatch_lifecycle_and_no_chassis_mode() -> None:
         assert len(fake_robot.base_velocities) == 4
         assert fake_robot.base_velocities[-1] == ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0)
 
-        # hold() calls stop_base RPC and holds arm pose.
+        # hold() while already stationary (after watchdog zeroed chassis) holds arm pose
+        # without invoking blocking stop_base() RPC.
+        robot.hold()
+        assert fake_robot.stop_base_calls == 0
+        assert len(fake_robot.arm_commands) == 6  # 5 send_action + 1 hold
+
+        # hold() while actively rotating invokes stop_base() once, then skips it on subsequent
+        # stationary hold ticks so 30 Hz startup/starvation waits are never stalled.
+        robot.send_action(_action_dict_from_state(fake_robot, chassis_wz=-0.25))
+        assert len(fake_robot.base_velocities) == 5
         robot.hold()
         assert fake_robot.stop_base_calls == 1
-        assert len(fake_robot.arm_commands) == 6  # 5 send_action + 1 hold
+        robot.hold()
+        assert fake_robot.stop_base_calls == 1
+        assert len(fake_robot.arm_commands) == 9  # 6 + 1 send_action + 2 holds
     finally:
         robot.disconnect()
     assert fake_robot.stop_base_calls == 2

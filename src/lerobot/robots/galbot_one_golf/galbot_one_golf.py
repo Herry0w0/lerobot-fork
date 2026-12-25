@@ -716,13 +716,14 @@ class GalbotOneGolf(Robot):
                 f"GalbotRobot.set_base_velocity(wz=0.0) failed with status {zero_failed_status}"
             )
 
-    def _safe_stop_base(self) -> None:
+    def _safe_stop_base(self, *, only_if_moving: bool = False) -> None:
         with self._chassis_lock:
             if (
                 self._robot is None
                 or self.config.dry_run
                 or not self._controllers_started
                 or (not self.config.enable_chassis and not self._chassis_moving)
+                or (only_if_moving and not self._chassis_moving)
             ):
                 self._chassis_moving = False
                 return
@@ -935,12 +936,15 @@ class GalbotOneGolf(Robot):
             )
 
     def hold(self) -> None:
-        """Stop chassis immediately and hold the last safe dual-arm pose."""
+        """Stop chassis if moving and hold the last safe dual-arm pose."""
         if not self._is_connected or self._robot is None:
             raise DeviceNotConnectedError(f"{self} is not connected")
         if self.config.dry_run:
             return
-        self._safe_stop_base()
+        # Only invoke the blocking stop_base() RPC when the chassis is actively moving;
+        # hold() runs at 30 Hz during startup/starvation waits and repeating stop_base()
+        # while already stationary stalls the control loop.
+        self._safe_stop_base(only_if_moving=True)
         measured_16d = self._last_state_16d if self._last_state_16d is not None else self._read_state_16d()
         self._send_arm_positions(self._safety_guard.hold_target(measured_16d))
 
