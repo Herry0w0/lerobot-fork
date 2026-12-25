@@ -71,24 +71,25 @@ DEFAULT_URDF_ARM_LIMITS: tuple[tuple[float, float], ...] = (
     (-1.538202778, 1.538202778),  # right_arm_joint7
 )
 
-# Standard starting pose (aligned with tools/set_start_pose.py).
+# Dual-arm starting pose aligned with the 161-episode frame-0 mean of
+# galbot_g1_ft12d_chassis_view_28s_17a (avoids wrist-camera pitch OOD vs teleop demos).
 DEFAULT_START_POSE_LEFT_ARM: tuple[float, ...] = (
-    1.5203,
-    -0.6245,
-    -0.9635,
-    -1.5254,
-    -0.7034,
-    -0.1852,
-    1.3015,
+    1.4619,
+    -0.8316,
+    -0.8873,
+    -1.7365,
+    -0.5918,
+    -0.2706,
+    1.3339,
 )
 DEFAULT_START_POSE_RIGHT_ARM: tuple[float, ...] = (
-    -1.5203,
-    0.6245,
-    0.9635,
-    1.5254,
-    0.7034,
-    0.1852,
-    -1.3015,
+    -1.6774,
+    0.7137,
+    1.0643,
+    1.6918,
+    0.6967,
+    0.3821,
+    -1.2369,
 )
 DEFAULT_START_POSE_HEAD: tuple[float, float] = (-0.0006, 0.4936)
 DEFAULT_START_POSE_LEG: tuple[float, ...] = (0.7068, 1.9138, 1.3607, -0.0002, 0.0)
